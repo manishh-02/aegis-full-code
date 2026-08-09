@@ -249,12 +249,71 @@ curl smoke tests, not just code review)
 - `pm2 logs aegis-backend --nostream` reviewed — no unexpected errors/warnings in any of
   the above requests.
 
+### GitHub Webhook + Ingestion Worker (this session)
+- Diagnosed and recovered from a **third** mid-session sandbox reset (apt-installed
+  Postgres 17/pgvector/Redis, `.env`, `node_modules`, `dist`, PM2 state all wiped; every
+  git-tracked source file survived via the Genspark auto-backup remote). Recovery redone
+  manually once more, then automated into a new committed script:
+  **`scripts/dev-recover.sh`** — idempotent one-shot recovery (installs missing apt
+  packages, starts services, recreates the `aegis` role/db/pgvector extension, recreates
+  `.env` from `.env.example` with ONLY local-dev-only values, `npm install`s both
+  projects if needed, runs migrations, builds, and (re)starts PM2). Run it first after
+  any future reset: `bash scripts/dev-recover.sh`. Re-verified both previously-fixed bugs
+  (OPENAI_API_KEY sandbox env-leakage, passwordHash-leak-in-login-response) are intact —
+  both live in git-tracked source, so both survived the reset automatically.
+- Committed the pending GitHub webhook receiver documentation into this file, then
+  **implemented the first real BullMQ Worker consumer**: `aegis-ingestion`.
+  - `src/services/ingestionService.ts` — `processIngestionJob()`: resolves the
+    repository owner's stored GitHub OAuth token, downloads a `.tar.gz` snapshot of the
+    exact pinned commit SHA directly from `GET /repos/{owner}/{repo}/tarball/{ref}` via
+    the platform `fetch`, extracts it with the `tar` package (`strip: 1` to drop GitHub's
+    wrapper directory), then walks the extracted tree with an **explicit iterative
+    stack-based DFS** (real DSA, not a recursive helper or a library) to compute file
+    count and lines-of-code while skipping `.git`/`node_modules`/`dist`/etc. Persists
+    `repository_stats`, records the `commits` row, advances `scan_stages`
+    (`QUEUED`→`INGESTION`→ready-for-`ANALYSIS`), publishes `INGESTION_STARTED`/
+    `INGESTION_COMPLETED`/`SCAN_FAILED` WebSocket events, and enqueues `aegis-analysis`
+    (still un-consumed — the next stage's worker doesn't exist yet, same honest gap one
+    step further along). If AWS S3 is configured, logs (does NOT silently pretend) that
+    upload code doesn't exist yet — snapshot stays on local disk under `SANDBOX_WORKDIR`.
+    If no GitHub connection token exists for the repo owner, throws BullMQ's
+    `UnrecoverableError` (not a generic retry-able error) with a clear message, and marks
+    the scan/stage `failed` — this is a config/data problem, not a transient one, so
+    retries would be pointless.
+  - `src/workers/ingestionWorker.ts` + `src/worker.ts` — a **separate Node process**
+    (own PM2 app `aegis-ingestion-worker`, own dedicated BullMQ Redis connection),
+    matching the required `Redis+BullMQ -> Background Worker -> C++ Analysis Engine`
+    architecture: the API server only enqueues, this process is the only thing that
+    dequeues/executes. Added `npm run dev:worker` / `start:worker` scripts and a second
+    app entry in root `ecosystem.config.cjs`.
+  - Installed `tar`/`@types/tar` (both audited clean, 0 vulnerabilities).
+  - **Smoke-tested for real**: (1) end-to-end "no GitHub connection" path — created a
+    real test user + a repository row pointed at the real public `octocat/Hello-World`
+    repo + a scan + manually enqueued the job; the worker correctly threw
+    `UnrecoverableError`, the scan and `INGESTION` stage were marked `failed` with the
+    exact message in the DB, and the queue showed `failed: 1, waiting: 0` (no retry
+    loop) via `/api/system/status`. (2) Verified the actual download+extract code path
+    (identical logic to `ingestionService.ts`) against the real, live GitHub tarball API
+    with no auth (anonymous rate-limited access, allowed for public repos) — downloaded
+    265 real bytes for `octocat/Hello-World@master`, extracted correctly, got the
+    expected `README` file. This proves the ingestion mechanics are correct; the only
+    missing piece for the full authenticated happy path is a real stored GitHub OAuth
+    token, which is correctly never fabricated. All test data cleaned up afterward (DB
+    verified back to 0 rows in `users`/`repositories`/`scans`).
+  - `npx tsc --noEmit` clean in `backend/` after all of the above; `npm run build`
+    produces `dist/worker.js`/`dist/workers/ingestionWorker.js`/
+    `dist/services/ingestionService.js`; both PM2 apps (`aegis-backend`,
+    `aegis-ingestion-worker`) online with clean logs.
+
 ### Not yet done in Phase 2
-- BullMQ **Worker** consumers for all 6 queues (only `Queue` producers exist — jobs can be
-  enqueued via `POST /findings/:id/remediate` or a webhook push event, but nothing will
-  ever process them yet — this is now the single biggest remaining Phase-2-adjacent gap).
+- BullMQ **Worker** consumers for the remaining 5 queues (`aegis-analysis`,
+  `aegis-embedding`, `aegis-ai-remediation`, `aegis-validation`, `aegis-pr-creation`) —
+  only `aegis-ingestion` now has a real consumer; this is the new single biggest
+  remaining Phase-2-adjacent gap (C++ engine + gRPC bridge is the blocker for
+  `aegis-analysis` specifically).
 - GitHub **App** (installation-based) flow — only user-OAuth exists so far.
-- Repository ingestion (clone/snapshot + S3 upload) service.
+- AWS S3 upload — ingestion worker detects if S3 is configured but does not upload to it
+  yet (logged honestly, not faked).
 - Rate-limit middleware is referenced (`rateLimit()` in `routes/auth.ts`) — confirm it's
   backed by Redis, not in-memory, before relying on it across multiple instances.
 - Re-run frontend against the live backend (`npm run dev` in `frontend/`) — not done this
@@ -345,30 +404,34 @@ given this project's intentionally-blank `.env`, including after fixing a real
 ambient-environment leak that would otherwise have made the OpenAI integration falsely
 appear configured in this specific sandbox.
 
-What remains is the actual "autonomous" processing half of the pipeline: BullMQ
-*workers* that consume the queues (an ingestion job and an AI-remediation job can now
-both be enqueued — via a webhook push or via `POST /findings/:id/remediate` — but nothing
-consumes either yet), the C++ analysis engine + gRPC bridge, the RAG/embedding pipeline,
-the GenAI patch-generation agent, the isolated validation sandbox, the PR-automation
-orchestrator, and all testing/Docker/CI/documentation deliverables. None of this is
-mocked or faked in the current codebase — it simply does not exist yet, and is reported
-here as such rather than being papered over.
+The **first real autonomous worker now exists**: `aegis-ingestion` genuinely downloads a
+repository snapshot from GitHub, extracts it, walks it with a real DFS, and persists
+real stats — proven against a real public repo, not mocked. What remains is the rest of
+the "autonomous" processing pipeline: workers for the other 5 queues (an AI-remediation
+job can be enqueued via `POST /findings/:id/remediate` but nothing consumes it yet), the
+C++ analysis engine + gRPC bridge (`aegis-analysis` is the very next queue with jobs
+waiting and no consumer), the RAG/embedding pipeline, the GenAI patch-generation agent,
+the isolated validation sandbox, the PR-automation orchestrator, and all
+testing/Docker/CI/documentation deliverables. None of this is mocked or faked in the
+current codebase — it simply does not exist yet, and is reported here as such rather
+than being papered over.
 
 ## Next Step (when work resumes)
-1. Write the first BullMQ Worker: `aegis-ingestion` — clone/snapshot the repo (to a temp
-   dir or, once S3 is wired, to `AWS_S3_BUCKET`), create/advance `scan_stages`, and hand
-   off to `aegis-analysis`. There is now a real end-to-end trigger for this (manual scan
-   button OR the GitHub webhook) — a job is sitting in the queue as soon as either fires,
-   waiting for a worker that doesn't exist yet.
-2. Start the C++ engine as its own CMake project with a minimal `.proto` + gRPC server
-   (single "ping"/health RPC first) before adding real analysis passes — this unblocks
-   `engine: down` in `/api/system/status` becoming `up` and gives the `aegis-analysis`
-   worker something real to call.
+1. Start the C++ engine as its own CMake project (`engine/`) with a minimal `.proto` +
+   gRPC server (single "ping"/health RPC first) before adding real analysis passes —
+   this unblocks `engine: down` in `/api/system/status` becoming `up`.
+2. Write the `aegis-analysis` BullMQ Worker in the backend that calls that gRPC server:
+   there is already a real job waiting in that queue as soon as an ingestion job
+   completes (see the worker skeleton pattern in `src/workers/ingestionWorker.ts` +
+   `src/worker.ts` — add a `createAnalysisWorker()` alongside the existing
+   `createIngestionWorker()` in the same `worker.ts` process).
 3. Continue down the original Phase 3→27 order (AST/CFG/call-graph passes with real DSA,
    embeddings/RAG, GenAI agent, sandbox validation, PR orchestrator, testing, Docker,
    CI/CD, docs), committing after each verified step, and keep updating this file every
    session.
-4. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
+4. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
+   manually redo the recovery steps.
+5. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
    `frontend/`, smoke-test via curl (or better, an actual test suite once Phase-appropriate),
    `git add && git commit` with a real descriptive message (do not rely solely on the
    automatic Genspark backup commit, which squashes everything into one non-descriptive

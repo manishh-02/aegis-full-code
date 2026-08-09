@@ -1,0 +1,59 @@
+import { logger } from './utils/logger.js';
+import { config } from './config/env.js';
+import { checkDatabaseHealth } from './db/pool.js';
+import { checkRedisHealth } from './queues/redis.js';
+import { createIngestionWorker } from './workers/ingestionWorker.js';
+
+/**
+ * Standalone Background Worker process entrypoint.
+ *
+ * This is deliberately a SEPARATE Node process from the Express API server
+ * (src/index.ts) — matching the required architecture:
+ *   GitHub -> Webhook -> Backend API -> Redis+BullMQ -> Background Worker -> ...
+ * The API server enqueues jobs; this process is the only thing that
+ * dequeues and executes them. Run via PM2 as its own app
+ * (`aegis-ingestion-worker`, see root ecosystem.config.cjs), independent of
+ * the `aegis-backend` API process — either can be restarted, scaled, or
+ * crash without taking the other down.
+ *
+ * As more pipeline stages get real workers (analysis, embedding,
+ * ai-remediation, validation, pr-creation), they will be added here as
+ * additional `create*Worker()` calls, all sharing this one process's
+ * lifecycle for now. Splitting them into further-separate processes later
+ * (e.g. once resource isolation between stages matters) is a pure
+ * infrastructure change and does not require touching any of the worker
+ * implementations themselves.
+ */
+
+async function main() {
+  const [dbUp, redisUp] = await Promise.all([checkDatabaseHealth(), checkRedisHealth()]);
+  if (!dbUp) {
+    logger.error('Database health check failed at worker startup — check DATABASE_URL in .env.');
+  }
+  if (!redisUp) {
+    logger.error('Redis health check failed at worker startup — check REDIS_URL in .env.');
+  }
+
+  const ingestionWorker = createIngestionWorker();
+
+  logger.info(
+    { concurrency: config.QUEUE_CONCURRENCY_INGESTION },
+    'Aegis background worker process started (consuming: aegis-ingestion)'
+  );
+
+  const workers = [ingestionWorker];
+
+  async function shutdown(signal: string) {
+    logger.info({ signal }, 'Worker process shutting down gracefully...');
+    await Promise.all(workers.map((w) => w.close()));
+    process.exit(0);
+  }
+
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+}
+
+main().catch((err) => {
+  logger.error({ err }, 'Fatal error during worker startup');
+  process.exit(1);
+});
