@@ -294,11 +294,22 @@ Everything below is **not implemented**:
 ## Local Dev Notes (this sandbox)
 - No systemd PID 1 / no Docker daemon here. Postgres and Redis are started with
   `sudo service postgresql start` and `sudo service redis-server start` — **these do not
-  persist across a sandbox reset** and must be re-run (this has happened twice so far in
-  this project's history; both times full recovery took: reinstall
-  postgresql-17/postgresql-17-pgvector/redis-server, recreate the `aegis` role/`aegis_dev`
-  db/`vector` extension, recreate `.env` from `.env.example` + inject the 3 local-only dev
-  values, `npm install` in `backend/`+`frontend/`, re-run the migration).
+  persist across a sandbox reset** and must be re-run (this has now happened **three**
+  times across this project's history; every time, full recovery took: reinstall
+  postgresql-17/postgresql-17-pgvector/postgresql-server-dev-17/redis-server, recreate the
+  `aegis` role/`aegis_dev` db/`vector` extension, recreate `.env` from `.env.example` +
+  inject the 3 local-only dev values, `npm install` in `backend/`+`frontend/`, re-run the
+  migration, rebuild, restart PM2).
+- **`scripts/dev-recover.sh`** (added after the third reset, committed to git so it
+  survives resets itself): a single idempotent script that automates every step above —
+  installs the missing apt packages, starts Postgres/Redis, (re)creates the `aegis`
+  role/db/pgvector extension, recreates `.env` from `.env.example` with **only**
+  local-dev-only DB/JWT values (never touches or fabricates any external integration
+  credential — those stay blank exactly as in `.env.example`), runs `npm install` in both
+  projects if `node_modules` is missing, runs migrations, builds the backend, and starts/
+  restarts it under PM2, finishing with a health-check + `/api/system/status` curl. Safe
+  to re-run any time, including when nothing is broken. Run it first thing after any
+  sandbox reset: `bash scripts/dev-recover.sh`.
 - Postgres: role `aegis` / password `aegis_dev_password` / db `aegis_dev`, pgvector
   extension enabled. Connection string is already in `/home/user/webapp/.env`
   (`DATABASE_URL`).
