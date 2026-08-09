@@ -1,0 +1,66 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html, body, #root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: #05070a;
+  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #252d3d;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3a4456;
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+@layer components {
+  .aegis-card {
+    @apply bg-base-850 border border-base-700 rounded-lg;
+  }
+  .aegis-btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-md px-3.5 py-2 text-sm font-medium
+      transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+  .aegis-btn-primary {
+    @apply aegis-btn bg-accent hover:bg-accent-dim text-white;
+  }
+  .aegis-btn-secondary {
+    @apply aegis-btn bg-base-700 hover:bg-base-600 text-slate-200 border border-base-600;
+  }
+  .aegis-btn-ghost {
+    @apply aegis-btn bg-transparent hover:bg-base-800 text-slate-300;
+  }
+  .aegis-input {
+    @apply bg-base-900 border border-base-600 rounded-md px-3 py-2 text-sm text-slate-200
+      placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-accent focus:border-accent;
+  }
+  .aegis-badge {
+    @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide;
+  }
+}
