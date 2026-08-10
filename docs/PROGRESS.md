@@ -353,7 +353,7 @@ Everything below is **not implemented**:
 ## Local Dev Notes (this sandbox)
 - No systemd PID 1 / no Docker daemon here. Postgres and Redis are started with
   `sudo service postgresql start` and `sudo service redis-server start` — **these do not
-  persist across a sandbox reset** and must be re-run (this has now happened **three**
+  persist across a sandbox reset** and must be re-run (this has now happened **four**
   times across this project's history; every time, full recovery took: reinstall
   postgresql-17/postgresql-17-pgvector/postgresql-server-dev-17/redis-server, recreate the
   `aegis` role/`aegis_dev` db/`vector` extension, recreate `.env` from `.env.example` +
@@ -368,7 +368,37 @@ Everything below is **not implemented**:
   projects if `node_modules` is missing, runs migrations, builds the backend, and starts/
   restarts it under PM2, finishing with a health-check + `/api/system/status` curl. Safe
   to re-run any time, including when nothing is broken. Run it first thing after any
-  sandbox reset: `bash scripts/dev-recover.sh`.
+  sandbox reset: `bash scripts/dev-recover.sh`. **Proven twice now**: it fully recovered
+  the environment end-to-end (in ~67s) during the fourth reset, which happened mid-session
+  while `ingestionService.ts` / `worker.ts` / `workers/ingestionWorker.ts` existed only on
+  disk (uncommitted) — those three files were wiped by the reset and had to be
+  recreated from memory afterward, but the DB/Redis/env/PM2 recovery itself was fully
+  automated.
+- **New operating rule adopted after the fourth reset**: commit to git immediately after
+  every successful build, *before* doing any further exploration/smoke-testing on that
+  code. Uncommitted changes do **not** survive a sandbox reset even though git history
+  does. This directly caused ~15 minutes of rework the fourth time (recreating 3 files
+  from memory) that a slightly-earlier commit would have avoided.
+- **Git divergence from the platform's own auto-backup mechanism (resolved)**: separately
+  from this project's own commits, the Genspark platform periodically auto-backs-up the
+  on-disk working tree to `origin/main` under its own commit (author `Asitonly
+  <asitonly6@gmail.com>`, message `"genspark auto-backup"`). During the fourth-reset
+  recovery this created a real divergence: the auto-backup had captured
+  `ingestionService.ts`/`worker.ts`/`workers/ingestionWorker.ts` from disk (as commit
+  `32c828d`, parent `8f03ec4`) *before* the reset wiped the uncommitted copies, while the
+  manual recreation-from-memory + `docs/PROGRESS.md` updates were committed locally as
+  `1e8a6be`, also on parent `8f03ec4` — two sibling commits, so `git push origin main` was
+  rejected ("fetch first"). Verified via `git diff 32c828d 1e8a6be -- <file>` that the
+  recreated TypeScript files were **byte-identical** to the auto-backup's captured
+  version (confirming the from-memory recreation was accurate), and via
+  `git show 32c828d --stat` that the auto-backup commit did **not** include
+  `docs/PROGRESS.md` (so local had strictly more content). Resolution: plain
+  `git merge origin/main` — clean, no conflicts (the auto-backup's file changes were a
+  pure subset of local's) — then pushed the merge commit successfully. **Lesson**: this
+  auto-backup mechanism can legitimately race with an agent's own commits after a reset;
+  always `git fetch` + inspect before assuming a rejected push means real conflicting
+  work exists — diff the divergent tips file-by-file before choosing merge vs.
+  force-push.
 - Postgres: role `aegis` / password `aegis_dev_password` / db `aegis_dev`, pgvector
   extension enabled. Connection string is already in `/home/user/webapp/.env`
   (`DATABASE_URL`).
