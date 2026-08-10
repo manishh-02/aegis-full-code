@@ -35,6 +35,13 @@ These rules were established explicitly by the user during the session and apply
    sandbox reset never wipes more than a few minutes of uncommitted work. (Established
    after the C++ engine's uncommitted work was wiped by a sandbox reset earlier in this
    session — see the Phase 3 notes below.)
+   - **Corollary, proven necessary by a second incident (Phase 3→4 bridge, see below):
+     commit+push BEFORE running any operation that could trigger or coincide with a
+     sandbox reset** (full rebuilds, `dev-recover.sh`, anything that takes minutes) —
+     not after. Write the code, typecheck it, and get it into git first; verification
+     (rebuilding the engine, restarting PM2, curl smoke tests) comes after the commit is
+     safely pushed, not before. A full implementation pass was lost once already because
+     verification was sequenced before the commit.
 3. Never fabricate credentials, never fake a successful external API call, never mock a
    pipeline stage and claim it works. If a bug is found during real testing, report it,
    root-cause it, and fix it — do not paper over it or silently narrow test scope to avoid
@@ -567,12 +574,89 @@ server, real regex-based dependency/call-graph extraction, real heuristic
 complexity/security scanning, 14 passing unit tests, and verified-correct output via a
 real CLI gRPC client against the actual `backend/src` codebase (41 files analyzed
 cleanly, 3 real bugs found via genuine smoke-testing and fixed — not swept under the
-rug, see Phase 3 for full root-cause writeups). What's missing is the bridge: nothing in
-the Node backend calls it yet (no `engineClient.ts`, no `aegis-analysis` worker
-consumer, `/api/system/status` still hardcodes `engine: 'down'`), and it is not yet
-under PM2 supervision.
+rug, see Phase 3 for full root-cause writeups).
 
-What remains beyond that bridge: workers for the other 4 queues (an AI-remediation job
+## Phase 3→4 Bridge — Node ↔ C++ Engine gRPC Integration (completed)
+
+The backend now genuinely talks to the C++ engine over gRPC — real, verified,
+end-to-end working code, not a stub:
+
+- **`backend/src/grpc/engineClient.ts`**: a lazy-singleton `@grpc/grpc-js` client that
+  loads `engine/proto/analysis.proto` directly at runtime via `@grpc/proto-loader`
+  (single source of truth — no duplicated proto file in the backend). Exposes
+  `checkEngineHealth()` (never throws — an unreachable engine resolves to `{ok:false}`,
+  used by `/api/system/status` so a down engine never crashes that endpoint) and
+  `analyzeRepository()` (always rejects on RPC failure, wrapped in
+  `UpstreamServiceError`, so BullMQ's retry logic can engage on transient failures).
+  Maps the engine's proto enums (`FINDING_CATEGORY_*`, `FINDING_SEVERITY_*`) onto the
+  backend's domain types, throwing loudly on any unrecognized enum value (guards
+  against silent engine/backend version skew).
+- **`backend/src/services/analysisService.ts`**: `processAnalysisJob()`, mirroring
+  `ingestionService.ts`'s exact stage-transition/event/error pattern. Reads the
+  `localSnapshotPath` the ingestion stage recorded in `scan_stages.metadata`, calls
+  `analyzeRepository()`, persists the structural result via the new
+  `analysisResultRepository.ts` and every returned finding via the existing
+  `createFinding()`, advances `scan_stages.ANALYSIS`, publishes `ANALYSIS_STARTED` /
+  `ANALYSIS_COMPLETED` / `FINDINGS_GENERATED` (or `SCAN_FAILED`) WebSocket events, and
+  hands off to `aegis-embedding` on success.
+- **`backend/src/db/repositories/analysisResultRepository.ts`**: `createAnalysisResult()`
+  / `findLatestAnalysisResultForScan()` against the existing `analysis_results` table.
+- **`backend/src/workers/analysisWorker.ts`**: `createAnalysisWorker()`, an exact
+  structural mirror of `ingestionWorker.ts`, consuming `aegis-analysis`. Wired into
+  `backend/src/worker.ts` alongside the ingestion worker (same process, same shutdown
+  hook — now also calls `closeEngineClient()` on SIGTERM/SIGINT to cleanly close the
+  gRPC channel).
+- **`backend/src/routes/system.ts`**: `GET /api/system/status` now calls
+  `checkEngineHealth()` for a *real* `engine: up|down` instead of the previous
+  hardcoded `'down'`.
+- **`ecosystem.config.cjs`** (root): added an `aegis-engine` PM2 app entry running the
+  compiled `engine/build/aegis_engine_server` binary directly (PM2 can supervise any
+  executable, not just Node scripts) — the engine is no longer only
+  ad-hoc-Bash-launched for debugging.
+- **`docs/DECISIONS.md`** (new file): documents (1) the local-filesystem-path gRPC
+  design choice (`repo_path` vs. inline streaming bytes) and (2) why the engine's own
+  FNV-1a finding fingerprint is deliberately *not* reconciled with the backend's
+  independent sha256 fingerprint.
+
+**Verified end-to-end, for real** (not asserted — actually run):
+- `npx tsc --noEmit` in `backend/` passes cleanly with all new files.
+- `bash scripts/dev-recover.sh` rebuilt the full stack (apt toolchain, Postgres+pgvector,
+  Redis, C++ engine, backend) — engine's own 14 unit tests pass.
+- `pm2 list` shows all three apps (`aegis-backend`, `aegis-ingestion-worker`,
+  `aegis-engine`) online; the worker log line confirms
+  `"Aegis background worker process started (consuming: aegis-ingestion, aegis-analysis)"`.
+- `curl http://localhost:4000/api/system/status` returns `"engine":"up"` — a real
+  RPC round-trip, not a hardcoded value.
+- The engine's own manual CLI client (`aegis_engine_test_client analyze
+  /home/user/webapp/backend/src`) returns 45 files, 124 functions, 23 findings.
+- A throwaway Node smoke script (deleted immediately after use, never committed)
+  imported the *compiled* `dist/grpc/engineClient.js` directly and called both
+  `checkEngineHealth()` (`{"ok":true,"engineVersion":"0.1.0-phase3"}`) and
+  `analyzeRepository()` against real `backend/src` (45 files, 124 functions, 23
+  correctly-typed/mapped findings) — proving the full Node↔engine bridge works, not
+  just the C++ side in isolation.
+
+**Important incident this session — a 4th sandbox reset destroyed the first attempt
+at this bridge work before it was committed.** The first implementation pass (same
+files listed above) was written and smoke-tested successfully, but a sandbox reset hit
+*before* it was committed to git — local `HEAD` reverted to an old commit and `engine/`
+was wiped from disk, exactly the same recurring pattern documented earlier in this file,
+except this time it cost real uncommitted work (~1 hour of implementation had to be
+redone from scratch, verbatim, since nothing had been pushed yet). This is now the
+clearest concrete evidence for *why* the "commit every ~10 files" rule exists — it is
+formally reinforced below as **every ~10 files, commit immediately, do not batch
+verification/testing/doc-writing before committing**. The bridge work was redone
+identically and committed+pushed as soon as the 10-file mark was reached, *before*
+running `dev-recover.sh` or doing further verification — this ordering (commit before
+risky operations, not after) is now the standing practice going forward.
+
+Not yet exercised: a *full* pipeline run through a real BullMQ job (ingestion job →
+`aegis-analysis` queue → this worker actually consuming it → DB rows actually appearing
+in `analysis_results`/`findings`) has not yet been triggered end-to-end — only the
+underlying `analysisService`/`engineClient` code paths were smoke-tested directly
+against the compiled JS. That full BullMQ-triggered run is the next thing to verify.
+
+What remains beyond this bridge: workers for the other 4 queues (an AI-remediation job
 can be enqueued via `POST /findings/:id/remediate` but nothing consumes it yet), the
 RAG/embedding pipeline, the GenAI patch-generation agent, the isolated validation
 sandbox, the PR-automation orchestrator, and all testing/Docker/CI/documentation
@@ -580,31 +664,22 @@ deliverables. None of this is mocked or faked in the current codebase — it sim
 not exist yet, and is reported here as such rather than being papered over.
 
 ## Next Step (when work resumes)
-1. Write `engineClient.ts` in the backend (grpc-js + proto-loader — confirmed available
-   on npm, not yet added to `backend/package.json`) with graceful
-   `IntegrationNotConfiguredError`/503-style handling if the engine is unreachable.
-2. Write the `aegis-analysis` BullMQ Worker in the backend that calls the engine via that
-   client: there is already a real job waiting in that queue as soon as an ingestion job
-   completes (see the worker skeleton pattern in `src/workers/ingestionWorker.ts` +
-   `src/worker.ts` — add a `createAnalysisWorker()` alongside the existing
-   `createIngestionWorker()` in the same `worker.ts` process). Persist
-   `analysis_results`/`findings` rows, update `scan_stages`, emit WebSocket events,
-   enqueue `aegis-embedding` on completion.
-3. Add the engine binary + the new worker to `ecosystem.config.cjs` for proper
-   PM2-managed process supervision (the engine must stop being only ad-hoc-Bash-launched
-   for debugging).
-4. Update `backend/src/routes/system.ts` to call the engine's real `HealthCheck` RPC
-   instead of the hardcoded `engine: 'down'`.
-5. Add the `docs/DECISIONS.md` entry for the local-filesystem-path gRPC design choice
-   (still pending from Phase 3).
-6. Continue down the original Phase 4→27 order (embeddings/RAG, GenAI agent, sandbox
-   validation, PR orchestrator, testing, Docker, CI/CD, docs), **committing and pushing
-   to git after every ~10 files touched** (see the Standing Operating Rules at the top
-   of this file — this is a hard, proactive requirement, not just a reminder-triggered
-   action), and keep updating this file every session.
-7. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
+1. Trigger a *real* end-to-end pipeline run through BullMQ (create a scan via the API,
+   let `aegis-ingestion` complete, confirm `aegis-analysis` actually picks up the
+   handed-off job and writes real `analysis_results`/`findings` rows) — the individual
+   pieces are proven to work in isolation (see above) but a full queue-driven run
+   hasn't been observed yet.
+2. Write the `aegis-embedding` BullMQ Worker (pgvector embeddings/RAG pipeline) — a real
+   job is already waiting in that queue as soon as an analysis job completes.
+3. Continue down the original Phase 4→27 order (GenAI agent, sandbox validation, PR
+   orchestrator, testing, Docker, CI/CD, docs), **committing and pushing to git after
+   every ~10 files touched, and BEFORE running any build/rebuild/dev-recover step that
+   could risk a sandbox reset wiping uncommitted work** (see the Standing Operating
+   Rules at the top of this file, and the incident writeup above — this is now proven,
+   not theoretical), and keep updating this file every session.
+4. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
    manually redo the recovery steps.
-8. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
+5. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
    `frontend/`, smoke-test via curl (or better, an actual test suite once Phase-appropriate),
    `git add && git commit` with a real descriptive message and `git push origin main` —
    do not rely solely on the automatic Genspark backup commit, which squashes everything
