@@ -1,0 +1,108 @@
+syntax = "proto3";
+
+package aegis.engine.v1;
+
+// AEGIS Analysis Engine — gRPC contract between the Node.js backend
+// (specifically the `aegis-analysis` BullMQ Worker) and this C++ engine.
+//
+// Design decision (see docs/DECISIONS.md): the engine reads the repository
+// snapshot from a LOCAL FILESYSTEM PATH rather than receiving file contents
+// inline over gRPC. In this sandbox, the ingestion worker already extracts
+// the tarball to `SANDBOX_WORKDIR/scans/<scanId>/repo` on the same machine,
+// so the engine (run as a sibling process on that same machine) can read it
+// directly — this avoids streaming potentially large repositories over the
+// wire twice. In a real distributed deployment this directory would live on
+// a shared volume (e.g. an EFS/NFS mount, or the engine would download the
+// same S3 snapshot key itself) — the RPC contract does not change either
+// way, only how `repo_path` resolves to bytes on disk.
+service AnalysisEngine {
+  // Lightweight liveness/readiness probe. Used by the backend's
+  // /api/system/status endpoint to report `engine: up|down` truthfully.
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+
+  // Runs the full static-analysis pipeline (DFS file walk, dependency graph
+  // construction, Tarjan strongly-connected-components cycle detection,
+  // Aho-Corasick multi-pattern security scanning, cyclomatic complexity
+  // scoring, heuristic call graph) over a repository snapshot already
+  // extracted to disk, and returns structured findings + graphs.
+  rpc AnalyzeRepository(AnalyzeRepositoryRequest) returns (AnalyzeRepositoryResponse);
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  bool ok = 1;
+  string engine_version = 2;
+  int64 uptime_seconds = 3;
+}
+
+message AnalyzeRepositoryRequest {
+  string scan_id = 1;
+  string repository_id = 2;
+  // Absolute path on disk to the extracted repository snapshot root
+  // (see service-level comment above for why this is a path, not bytes).
+  string repo_path = 3;
+}
+
+enum FindingCategory {
+  FINDING_CATEGORY_UNSPECIFIED = 0;
+  FINDING_CATEGORY_SECURITY = 1;
+  FINDING_CATEGORY_COMPLEXITY = 2;
+  FINDING_CATEGORY_ARCHITECTURE = 3;
+}
+
+enum FindingSeverity {
+  FINDING_SEVERITY_UNSPECIFIED = 0;
+  FINDING_SEVERITY_CRITICAL = 1;
+  FINDING_SEVERITY_HIGH = 2;
+  FINDING_SEVERITY_MEDIUM = 3;
+  FINDING_SEVERITY_LOW = 4;
+  FINDING_SEVERITY_INFO = 5;
+}
+
+message Finding {
+  string rule_id = 1;
+  FindingCategory category = 2;
+  FindingSeverity severity = 3;
+  string title = 4;
+  string description = 5;
+  string file_path = 6;
+  int32 start_line = 7;
+  int32 end_line = 8;
+  string cwe = 9;
+  double confidence = 10;
+  string fingerprint = 11; // stable hash for cross-scan de-duplication
+  string snippet = 12;     // short source excerpt used as evidence
+}
+
+// One directed edge in the file-level dependency graph: `from` file imports/
+// includes `to` file (both are repo-root-relative paths).
+message DependencyEdge {
+  string from = 1;
+  string to = 2;
+}
+
+// One directed edge in the heuristic function-level call graph.
+message CallEdge {
+  string caller = 1; // "path/to/file.ts::functionName"
+  string callee = 2;
+}
+
+// One cycle found by Tarjan's strongly-connected-components algorithm over
+// the dependency graph — a circular dependency among 2+ files.
+message DependencyCycle {
+  repeated string files = 1;
+}
+
+message AnalyzeRepositoryResponse {
+  string engine_version = 1;
+  int32 file_count = 2;
+  int32 function_count = 3;
+  int32 class_count = 4;
+  int32 duration_ms = 5;
+
+  repeated DependencyEdge dependency_graph = 6;
+  repeated CallEdge call_graph = 7;
+  repeated DependencyCycle circular_dependencies = 8;
+  repeated Finding findings = 9;
+}
