@@ -45,16 +45,21 @@ echo "==> Aegis dev environment recovery starting in: $ROOT_DIR"
 # 1. System packages (Postgres 17 + pgvector, Redis)
 # ---------------------------------------------------------------------------
 NEED_APT_INSTALL=0
-for pkg in postgresql-17 postgresql-17-pgvector postgresql-server-dev-17 redis-server; do
+for pkg in postgresql-17 postgresql-17-pgvector postgresql-server-dev-17 redis-server \
+           cmake protobuf-compiler protobuf-compiler-grpc libprotobuf-dev \
+           libgrpc++-dev libgrpc-dev; do
   if ! dpkg -s "$pkg" >/dev/null 2>&1; then
     NEED_APT_INSTALL=1
   fi
 done
 
 if [ "$NEED_APT_INSTALL" -eq 1 ]; then
-  echo "==> Installing missing system packages (postgresql-17, pgvector, redis-server)..."
+  echo "==> Installing missing system packages (postgresql-17, pgvector, redis-server, cmake, protobuf, grpc)..."
   sudo apt-get update -qq
-  sudo apt-get install -y -qq postgresql-17 postgresql-17-pgvector postgresql-server-dev-17 redis-server
+  sudo apt-get install -y -qq \
+    postgresql-17 postgresql-17-pgvector postgresql-server-dev-17 redis-server \
+    cmake protobuf-compiler protobuf-compiler-grpc libprotobuf-dev \
+    libgrpc++-dev libgrpc-dev pkg-config
 else
   echo "==> System packages already present, skipping apt install."
 fi
@@ -163,11 +168,26 @@ echo "==> Building backend..."
 (cd "$ROOT_DIR/backend" && npm run build)
 
 # ---------------------------------------------------------------------------
+# 7b. Build C++ engine (if the engine/ directory exists but hasn't been
+#     configured/built yet in this sandbox instance — a fresh reset wipes
+#     the build/ directory and the apt-installed toolchain, but the
+#     CMakeLists.txt / src / proto files survive via git).
+# ---------------------------------------------------------------------------
+if [ -d "$ROOT_DIR/engine" ] && [ -f "$ROOT_DIR/engine/CMakeLists.txt" ]; then
+  echo "==> Building C++ analysis engine..."
+  mkdir -p "$ROOT_DIR/engine/build"
+  (cd "$ROOT_DIR/engine/build" && cmake .. -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build . -j"$(nproc)")
+  echo "==> Running engine unit tests..."
+  (cd "$ROOT_DIR/engine/build" && ./aegis_core_tests)
+fi
+
+# ---------------------------------------------------------------------------
 # 8. Start via PM2
 # ---------------------------------------------------------------------------
 echo "==> (Re)starting aegis-backend via PM2..."
 fuser -k 4000/tcp 2>/dev/null || true
-(cd "$ROOT_DIR" && pm2 start ecosystem.config.cjs 2>&1) || (cd "$ROOT_DIR" && pm2 restart aegis-backend)
+fuser -k 50051/tcp 2>/dev/null || true
+(cd "$ROOT_DIR" && pm2 start ecosystem.config.cjs 2>&1) || (cd "$ROOT_DIR" && pm2 restart all)
 
 sleep 1
 echo "==> Smoke test:"
