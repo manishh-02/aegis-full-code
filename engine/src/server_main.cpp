@@ -82,7 +82,17 @@ class AnalysisEngineServiceImpl final : public aegis::engine::v1::AnalysisEngine
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "repo_path must not be empty");
     }
 
-    const aegis::AnalysisResult result = aegis::run_full_analysis(repo_path);
+    aegis::AnalysisResult result;
+    try {
+      result = aegis::run_full_analysis(repo_path);
+    } catch (const std::exception& ex) {
+      std::cerr << "[aegis-engine] AnalyzeRepository EXCEPTION: " << ex.what() << std::endl;
+      return grpc::Status(grpc::StatusCode::INTERNAL,
+                           std::string("analysis failed: ") + ex.what());
+    } catch (...) {
+      std::cerr << "[aegis-engine] AnalyzeRepository UNKNOWN EXCEPTION" << std::endl;
+      return grpc::Status(grpc::StatusCode::INTERNAL, "analysis failed: unknown exception");
+    }
 
     response->set_engine_version(kEngineVersion);
     response->set_file_count(result.file_count);

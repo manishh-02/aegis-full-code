@@ -57,7 +57,19 @@ std::vector<std::vector<std::string>> find_circular_dependencies(
 
     while (!work_stack.empty()) {
       Frame& frame = work_stack.back();
-      const std::string& v = frame.node;
+      // NOTE: `v` is intentionally a *copy*, not a reference, of
+      // frame.node. `frame` is a reference into `work_stack`'s backing
+      // array; later in this loop body we call `work_stack.pop_back()`
+      // (and, in the sibling branch below, `work_stack.push_back(...)`,
+      // which can reallocate). Either mutation invalidates `frame` and
+      // any reference bound to its members. `v` is read *after* the
+      // pop_back() (e.g. `lowlink[v]`, `index[v]`) below, so it must own
+      // its own storage rather than alias a Frame that may already be
+      // destroyed/moved by then — otherwise this is a dangling-reference
+      // read (undefined behavior; in practice it corrupted std::string's
+      // internal length/capacity and crashed inside
+      // basic_string::_M_create on some inputs).
+      const std::string v = frame.node;
       const auto& neighbors = neighbors_of(v);
 
       if (frame.neighbor_index < neighbors.size()) {
