@@ -5,6 +5,46 @@ meaningful implementation step, before committing.
 
 ---
 
+## ⚠️ Standing Operating Rules (read this before doing anything else)
+
+These rules were established explicitly by the user during the session and apply for the
+**entire remaining duration of the project**, across every phase and every future session
+(including after a sandbox reset — re-read this file first thing on resume):
+
+1. **Commit and push to git after every ~10 files created/modified — no exceptions,
+   proactive, not just when reminded.** Do not let uncommitted work accumulate past ~10
+   files under any circumstances (this includes new files AND modified existing files,
+   counted together). This is separate from and in addition to the "commit immediately
+   after a successful build" rule below — it is a hard ceiling on how much uncommitted
+   work may exist at any point in time.
+   - Concretely: keep a running mental (or `TodoWrite`) tally of files touched since the
+     last commit+push. On reaching ~10, stop mid-task if necessary, commit with a real
+     descriptive message (not a generic one), and `git push origin main` before
+     continuing the interrupted work.
+   - Verify after every push that `git status --short` is clean and `git log --oneline
+     origin/main -1` matches local `HEAD` — do not assume the push succeeded silently.
+   - This rule exists because the platform's own "genspark auto-backup" mechanism has
+     independently raced with manual work multiple times this session (see the divergence
+     episodes below), and because sandbox resets have destroyed uncommitted `engine/`
+     work outright at least once. Frequent, real, descriptively-messaged commits are the
+     only defense against both failure modes.
+   - When the user explicitly says "push and save the work" (in any phrasing) at any
+     point, treat it as an unconditional, immediate directive: commit + push everything
+     outstanding **before** doing anything else, even if fewer than 10 files are pending.
+2. **Commit immediately after every successful build/test run**, even mid-feature, so a
+   sandbox reset never wipes more than a few minutes of uncommitted work. (Established
+   after the C++ engine's uncommitted work was wiped by a sandbox reset earlier in this
+   session — see the Phase 3 notes below.)
+3. Never fabricate credentials, never fake a successful external API call, never mock a
+   pipeline stage and claim it works. If a bug is found during real testing, report it,
+   root-cause it, and fix it — do not paper over it or silently narrow test scope to avoid
+   hitting it (see the Phase 3 "two real bugs found via smoke-testing" episode below for
+   the standard this session holds itself to).
+4. If a sandbox reset happens, run `bash scripts/dev-recover.sh` first before manually
+   redoing any recovery steps.
+
+---
+
 ## Phase 0 — Project Initialization
 **Status:** ✅ Complete
 
@@ -319,15 +359,98 @@ curl smoke tests, not just code review)
 - Re-run frontend against the live backend (`npm run dev` in `frontend/`) — not done this
   session, only the raw REST/WS contract was curl-tested.
 
-## Phase 3+ — Not Started
+## Phase 3 — C++ Analysis Engine (Core Passes + gRPC Server)
+**Status:** 🟡 Substantially complete — engine builds, passes unit tests, and produces
+correct output against the real `backend/src` codebase via gRPC. **Not yet wired to the
+Node backend** (no `engineClient.ts`, no `aegis-analysis` BullMQ worker, engine not yet
+added to PM2 — see remaining Phase 3 items below).
+
+- Toolchain: system-installed (apt) `cmake`, `protobuf-compiler`, `protobuf-compiler-grpc`,
+  `libprotobuf-dev`, `libgrpc++-dev`, `libgrpc-dev` (protobuf 3.21.12 / gRPC 1.51.1) — no
+  vendored/fetched dependencies, for reproducible builds. C++17, GNU g++ 14.2.0.
+- `engine/proto/analysis.proto` — `AnalysisEngine` gRPC service (`HealthCheck`,
+  `AnalyzeRepository`); `Finding`/`FindingCategory`/`FindingSeverity` messages match the
+  `findings` table's `category`/`severity` CHECK constraints exactly. The engine reads
+  repository snapshots from a **local filesystem path** (`repo_path`), not inline file
+  bytes over gRPC — avoids double-streaming large repos. *(Architectural decision — still
+  needs to be added to `docs/DECISIONS.md`, not yet written.)*
+- Real DSA implementations (per project mandate — no shortcuts):
+  - **Iterative stack-based DFS** (`repo_walker.cpp`) — explicit `std::stack`, not
+    recursion or `recursive_directory_iterator`.
+  - **Iterative Tarjan's SCC** (`tarjan_scc.cpp`) — explicit work-stack simulating
+    recursion, used for circular-dependency detection over the file-level dependency
+    graph.
+  - **Aho-Corasick automaton** (`aho_corasick.cpp`) — Trie + BFS failure links,
+    single-pass multi-signature security/secret scan per file (10 fixed rules,
+    `security_scanner.cpp`).
+  - **LRU cache** (`lru_cache.hpp`) — templated, `std::list` + `std::unordered_map`,
+    O(1) get/put. Infrastructure only so far — not yet wired into the orchestrator's
+    actual call path.
+  - **FNV-1a hashing** (`hashing.cpp`) — deterministic 64-bit finding fingerprints.
+- Regex-based dependency graph (`dependency_graph.cpp`) — JS/TS `import`/`require`/dynamic
+  `import()`, Python relative imports, C/C++ quoted `#include`; resolves relative
+  specifiers against the known-file set only (intra-repo edges).
+- Heuristic cyclomatic complexity (`complexity_scanner.cpp`, McCabe-style, thresholds
+  High ≥15 / Medium ≥10) and heuristic name-based call graph (`call_graph.cpp`, only
+  emits an edge when the callee name is unambiguous repo-wide) both share one canonical
+  function-span extractor (`function_spans.hpp`/`.cpp`) to avoid the two independently
+  drifting apart.
+- `analysis_orchestrator.cpp` ties all passes together into `run_full_analysis()`;
+  `server_main.cpp` implements the gRPC service and calls it from `AnalyzeRepository`,
+  wrapped in `try/catch` so an internal exception becomes a logged `INTERNAL` gRPC status
+  instead of aborting the whole server process.
+- 14 assert-based unit tests (Tarjan/Aho-Corasick/LRU-cache/dependency-graph), all passing.
+- `engine/tests/manual_client_main.cpp` — genuine CLI gRPC client (`health`/`analyze`
+  subcommands) used for real end-to-end smoke testing ahead of the Node client existing.
+
+**Two real bugs were found (and fixed) by smoke-testing against the actual
+`backend/src` codebase, not synthetic-only fixtures** — reported and root-caused rather
+than swept under the rug, per this project's standing testing philosophy:
+1. **NodeNext `.js`→`.ts` import-resolution gap** — relative specifiers like
+   `'../config/env.js'` (source says `.js`, real file is `.ts`) weren't resolving.
+   Fixed in `dependency_graph.cpp`'s `resolve_relative_import()` by stripping a known
+   JS-family suffix before trying the extension-candidate list.
+2. **Control-flow keywords false-matching as function names** (e.g. a "function" named
+   `for`/`while`) — root cause: an overly-permissive 4th capture group in the shared
+   function-signature regex, independently duplicated in two files. Fixed by extracting
+   the shared logic into `function_spans.hpp`/`.cpp` with an explicit keyword-exclusion
+   set, eliminating the duplication-drift risk for good.
+
+**A third, more serious bug surfaced while re-verifying the two fixes above**: the
+server aborted (`SIGABRT`) analyzing `backend/src/db/`. Bisected via `dmesg` (confirmed
+genuine abort, not a hang), then root-caused via a gdb `catch throw` backtrace (a first
+attempt was inconclusive; a second attempt with the server already running under gdb
+caught it cleanly): a **dangling-reference bug in `tarjan_scc.cpp`** — `v` was bound as
+`const std::string&` aliasing a `Frame` living inside `work_stack`, but `work_stack.
+pop_back()` later in the same loop iteration destroyed that `Frame`, and `v` was read
+again afterward (`lowlink[v]`, `index[v]`, the SCC-stack unwind) — undefined behavior
+that corrupted `std::string`'s internal length field and crashed inside
+`basic_string::_M_create`. **Fixed** by making `v` an owning copy instead of a reference.
+Verified: all 14 unit tests still pass; `backend/src/db/` and the full `backend/src`
+(41 files, 136 dependency edges, 164 call edges, 23 findings, zero false positives) both
+analyze cleanly with no crash.
+
+**Remaining Phase 3 work (not yet started):**
+- Node-side `engineClient.ts` (grpc-js + proto-loader — confirmed available on npm,
+  not yet added to `backend/package.json`) with graceful `IntegrationNotConfiguredError`
+  handling if the engine is unreachable.
+- `aegis-analysis` BullMQ Worker: calls the engine via gRPC, persists
+  `analysis_results`/`findings` rows, updates `scan_stages`, emits WebSocket events,
+  enqueues the `aegis-embedding` stage.
+- Add the engine binary + the new worker to `ecosystem.config.cjs` for PM2 supervision
+  (currently only ever started ad-hoc for debugging — not the sanctioned pattern).
+- Update `backend/src/routes/system.ts`'s `/api/system/status` to call the engine's real
+  `HealthCheck` RPC instead of the current hardcoded `engine: 'down'`.
+- Add `docs/DECISIONS.md` entry for the local-filesystem-path (vs. inline-bytes) gRPC
+  design choice.
+
+## Phase 4+ — Not Started
 Everything below is **not implemented**:
 
-- **C++ analysis engine**: `engine/` directory does not exist yet at all. No CMake
-  project, no parser, no AST/CFG/call-graph/dependency-graph code, no DSA
-  (DFS/BFS/Tarjan/Trie/Aho-Corasick/LRU), no security/complexity/architecture rules.
-- **gRPC**: no `.proto` contracts, no generated stubs, no client/server wiring between
-  backend and engine (`ENGINE_GRPC_HOST`/`PORT` config vars exist but point at nothing).
-- **BullMQ Workers**: queues are defined; no consumers exist for any of the 6 queues.
+- **BullMQ Workers**: queues are defined; only `aegis-ingestion` has a consumer so far
+  (see Phase 2). No consumer exists yet for `aegis-analysis` (engine now exists and
+  works — see Phase 3 above — but nothing calls it from the backend yet) or the other 4
+  queues.
 - **AWS S3**: SDK not yet wired at all (no upload/download/pre-signed-URL code).
 - **Repository intelligence / embeddings / RAG**: no chunking, no embedding generation
   (pgvector table exists in schema but nothing writes to it), no vector retrieval.
@@ -404,35 +527,56 @@ given this project's intentionally-blank `.env`, including after fixing a real
 ambient-environment leak that would otherwise have made the OpenAI integration falsely
 appear configured in this specific sandbox.
 
-The **first real autonomous worker now exists**: `aegis-ingestion` genuinely downloads a
+The **first real autonomous worker exists**: `aegis-ingestion` genuinely downloads a
 repository snapshot from GitHub, extracts it, walks it with a real DFS, and persists
-real stats — proven against a real public repo, not mocked. What remains is the rest of
-the "autonomous" processing pipeline: workers for the other 5 queues (an AI-remediation
-job can be enqueued via `POST /findings/:id/remediate` but nothing consumes it yet), the
-C++ analysis engine + gRPC bridge (`aegis-analysis` is the very next queue with jobs
-waiting and no consumer), the RAG/embedding pipeline, the GenAI patch-generation agent,
-the isolated validation sandbox, the PR-automation orchestrator, and all
-testing/Docker/CI/documentation deliverables. None of this is mocked or faked in the
-current codebase — it simply does not exist yet, and is reported here as such rather
-than being papered over.
+real stats — proven against a real public repo, not mocked.
+
+**The C++ analysis engine now exists and genuinely works** (Phase 3, above): a real
+CMake project with real DSA (iterative DFS/Tarjan/Aho-Corasick/LRU/FNV-1a), a real gRPC
+server, real regex-based dependency/call-graph extraction, real heuristic
+complexity/security scanning, 14 passing unit tests, and verified-correct output via a
+real CLI gRPC client against the actual `backend/src` codebase (41 files analyzed
+cleanly, 3 real bugs found via genuine smoke-testing and fixed — not swept under the
+rug, see Phase 3 for full root-cause writeups). What's missing is the bridge: nothing in
+the Node backend calls it yet (no `engineClient.ts`, no `aegis-analysis` worker
+consumer, `/api/system/status` still hardcodes `engine: 'down'`), and it is not yet
+under PM2 supervision.
+
+What remains beyond that bridge: workers for the other 4 queues (an AI-remediation job
+can be enqueued via `POST /findings/:id/remediate` but nothing consumes it yet), the
+RAG/embedding pipeline, the GenAI patch-generation agent, the isolated validation
+sandbox, the PR-automation orchestrator, and all testing/Docker/CI/documentation
+deliverables. None of this is mocked or faked in the current codebase — it simply does
+not exist yet, and is reported here as such rather than being papered over.
 
 ## Next Step (when work resumes)
-1. Start the C++ engine as its own CMake project (`engine/`) with a minimal `.proto` +
-   gRPC server (single "ping"/health RPC first) before adding real analysis passes —
-   this unblocks `engine: down` in `/api/system/status` becoming `up`.
-2. Write the `aegis-analysis` BullMQ Worker in the backend that calls that gRPC server:
-   there is already a real job waiting in that queue as soon as an ingestion job
+1. Write `engineClient.ts` in the backend (grpc-js + proto-loader — confirmed available
+   on npm, not yet added to `backend/package.json`) with graceful
+   `IntegrationNotConfiguredError`/503-style handling if the engine is unreachable.
+2. Write the `aegis-analysis` BullMQ Worker in the backend that calls the engine via that
+   client: there is already a real job waiting in that queue as soon as an ingestion job
    completes (see the worker skeleton pattern in `src/workers/ingestionWorker.ts` +
    `src/worker.ts` — add a `createAnalysisWorker()` alongside the existing
-   `createIngestionWorker()` in the same `worker.ts` process).
-3. Continue down the original Phase 3→27 order (AST/CFG/call-graph passes with real DSA,
-   embeddings/RAG, GenAI agent, sandbox validation, PR orchestrator, testing, Docker,
-   CI/CD, docs), committing after each verified step, and keep updating this file every
-   session.
-4. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
+   `createIngestionWorker()` in the same `worker.ts` process). Persist
+   `analysis_results`/`findings` rows, update `scan_stages`, emit WebSocket events,
+   enqueue `aegis-embedding` on completion.
+3. Add the engine binary + the new worker to `ecosystem.config.cjs` for proper
+   PM2-managed process supervision (the engine must stop being only ad-hoc-Bash-launched
+   for debugging).
+4. Update `backend/src/routes/system.ts` to call the engine's real `HealthCheck` RPC
+   instead of the hardcoded `engine: 'down'`.
+5. Add the `docs/DECISIONS.md` entry for the local-filesystem-path gRPC design choice
+   (still pending from Phase 3).
+6. Continue down the original Phase 4→27 order (embeddings/RAG, GenAI agent, sandbox
+   validation, PR orchestrator, testing, Docker, CI/CD, docs), **committing and pushing
+   to git after every ~10 files touched** (see the Standing Operating Rules at the top
+   of this file — this is a hard, proactive requirement, not just a reminder-triggered
+   action), and keep updating this file every session.
+7. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
    manually redo the recovery steps.
-5. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
+8. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
    `frontend/`, smoke-test via curl (or better, an actual test suite once Phase-appropriate),
-   `git add && git commit` with a real descriptive message (do not rely solely on the
-   automatic Genspark backup commit, which squashes everything into one non-descriptive
-   "Copy from ..." message), and update this file.
+   `git add && git commit` with a real descriptive message and `git push origin main` —
+   do not rely solely on the automatic Genspark backup commit, which squashes everything
+   into one non-descriptive "Copy from ..." / "genspark auto-backup" message and can race
+   with manual commits — and update this file.
