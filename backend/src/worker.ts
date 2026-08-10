@@ -3,6 +3,8 @@ import { config } from './config/env.js';
 import { checkDatabaseHealth } from './db/pool.js';
 import { checkRedisHealth } from './queues/redis.js';
 import { createIngestionWorker } from './workers/ingestionWorker.js';
+import { createAnalysisWorker } from './workers/analysisWorker.js';
+import { closeEngineClient } from './grpc/engineClient.js';
 
 /**
  * Standalone Background Worker process entrypoint.
@@ -35,17 +37,24 @@ async function main() {
   }
 
   const ingestionWorker = createIngestionWorker();
+  const analysisWorker = createAnalysisWorker();
 
   logger.info(
-    { concurrency: config.QUEUE_CONCURRENCY_INGESTION },
-    'Aegis background worker process started (consuming: aegis-ingestion)'
+    {
+      concurrency: {
+        ingestion: config.QUEUE_CONCURRENCY_INGESTION,
+        analysis: config.QUEUE_CONCURRENCY_ANALYSIS,
+      },
+    },
+    'Aegis background worker process started (consuming: aegis-ingestion, aegis-analysis)'
   );
 
-  const workers = [ingestionWorker];
+  const workers = [ingestionWorker, analysisWorker];
 
   async function shutdown(signal: string) {
     logger.info({ signal }, 'Worker process shutting down gracefully...');
     await Promise.all(workers.map((w) => w.close()));
+    closeEngineClient();
     process.exit(0);
   }
 
