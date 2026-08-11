@@ -4,6 +4,7 @@ import { checkDatabaseHealth } from './db/pool.js';
 import { checkRedisHealth } from './queues/redis.js';
 import { createIngestionWorker } from './workers/ingestionWorker.js';
 import { createAnalysisWorker } from './workers/analysisWorker.js';
+import { createEmbeddingWorker } from './workers/embeddingWorker.js';
 import { closeEngineClient } from './grpc/engineClient.js';
 
 /**
@@ -38,18 +39,20 @@ async function main() {
 
   const ingestionWorker = createIngestionWorker();
   const analysisWorker = createAnalysisWorker();
+  const embeddingWorker = createEmbeddingWorker();
 
   logger.info(
     {
       concurrency: {
         ingestion: config.QUEUE_CONCURRENCY_INGESTION,
         analysis: config.QUEUE_CONCURRENCY_ANALYSIS,
+        embedding: config.QUEUE_CONCURRENCY_EMBEDDING,
       },
     },
-    'Aegis background worker process started (consuming: aegis-ingestion, aegis-analysis)'
+    'Aegis background worker process started (consuming: aegis-ingestion, aegis-analysis, aegis-embedding)'
   );
 
-  const workers = [ingestionWorker, analysisWorker];
+  const workers = [ingestionWorker, analysisWorker, embeddingWorker];
 
   async function shutdown(signal: string) {
     logger.info({ signal }, 'Worker process shutting down gracefully...');
