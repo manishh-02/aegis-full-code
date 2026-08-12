@@ -1057,6 +1057,93 @@ brings back whatever `.git/config` remote URLs existed *at tarball-creation time
 from this system prompt and `git remote set-url` before trusting push/fetch against it.
 Do not assume a previous session's fix to this "stuck."
 
+## Milestone: `aegis-pr-creation` worker implemented + live-verified (9th sandbox reset)
+
+**9th sandbox reset — a new, milder failure signature.** Unlike the 8th reset
+(corrupted local git `HEAD`), this reset preserved git state perfectly (`HEAD` at
+`80f9030`, `git status --short` clean) but wiped ALL runtime/ephemeral state:
+`backend/node_modules`, `frontend/node_modules`, `.env`, the PM2 daemon (fresh empty
+`pm2 list`), Postgres/Redis service state, and the C++ engine `build/` directory —
+essentially a full container/VM-level runtime reset with the persisted git repo on disk
+surviving intact. Since git was already correct, recovered via `bash
+scripts/dev-recover.sh` run directly against the existing checkout (faster than a
+tarball swap, since only ephemeral state needed rebuilding, not source code) — confirmed
+clean backend build, clean C++ engine build, all 14 engine unit tests passing, PM2 back
+online, `/health`/`/api/system/status` both green. The newly re-uploaded
+`webapp.tar.gz` backup was not needed this time and was left untouched.
+
+**Implemented the final pipeline-stage consumer: `aegis-pr-creation`.** This closes the
+last gap in the 6-stage BullMQ pipeline (ingestion → analysis → embedding →
+ai-remediation → validation → **pr-creation**). New/changed files (commit `4eb83c2`):
+- `backend/src/utils/diffParser.ts` (new) — a from-scratch unified-diff parser/applier
+  (`parseUnifiedDiff`, `applyHunksToContent`, `applyFileDiff`). Confirmed via `npm ls
+  parse-diff` that no third-party diff-parsing package is installed, so this was
+  hand-written as an explicit, auditable state machine (same philosophy as the DFS
+  repo-walker in `ingestionService.ts`) rather than adding a new dependency mid-project.
+  Needed because the PR-creation worker has no local git checkout to run `git apply`
+  against (unlike the validation-sandbox worker) — all edits must be computed in-memory
+  against file content fetched live from GitHub's Contents API.
+- `backend/src/services/prCreationService.ts` (new) — `processPrCreationJob()`:
+  patch→finding→repository lookup chain, `assertGithubOAuthConfigured()` gate, GitHub
+  access-token lookup via `github_connections`, branch creation from the default
+  branch's HEAD SHA, diff parsing, atomic multi-file commit, PR creation, and
+  persistence to `pull_requests` + `patches.status = 'applied'` +
+  `findings.status = 'resolved'` + `PR_CREATED` event. The generated PR body includes a
+  "*Made by Manish*" credit line (this satisfies the footer-credit requirement for
+  auto-generated PR descriptions specifically — the separate frontend UI footer credit
+  is still outstanding, tracked below).
+- `backend/src/workers/prCreationWorker.ts` (new) — `createPrCreationWorker()`,
+  structural mirror of `validationWorker.ts`.
+- `backend/src/services/githubApiService.ts` (modified) — added
+  `getDefaultBranchHeadSha()`, a private `fetchFileContent()` helper, and
+  `commitFilesToBranch()` implementing the GitHub Git Data API flow (fetch each touched
+  file's content at `baseSha` → apply diff hunks in-memory → create a blob per changed
+  file → create one new tree from `base_tree` → create one commit with `baseSha` as
+  parent → update the branch ref) — this produces ONE atomic commit touching an
+  arbitrary number of files, working around the Contents API's one-file-per-call
+  limitation.
+- `backend/src/worker.ts` (modified) — wired in the 6th worker; startup log now lists
+  all 6 consumed queues and `concurrency.pr`.
+
+**Live E2E verification — and a real bug found and fixed by testing it.** Wrote a
+temporary seed script (`backend/scripts/dev/seed-e2e-pr-creation.ts`, deleted after use,
+never committed) that created a real `repositories`→`findings`→`patches` chain (patch
+status forced directly to `'passed'`, bypassing validation since this test isolates the
+PR-creation stage) and enqueued a real `prCreationQueue.add('create-pr', {patchId})`
+job. Confirmed via PM2 logs that the job correctly threw `IntegrationNotConfiguredError`
+(HTTP 503, `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` unset) on every BullMQ retry
+attempt (1, 2, 3) — never fabricated a PR URL. **However**, the first version of
+`processPrCreationJob()` had `assertGithubOAuthConfigured()` and the access-token
+lookup positioned *before* the `try` block, so on this specific failure path the `catch`
+block (which sets `patches.status = 'failed'` and publishes `SCAN_FAILED`) never ran —
+confirmed via `psql` that after all 3 retries were exhausted, `patches.status` was still
+stuck at `'passed'` with zero rows in `pull_requests`, and no `SCAN_FAILED` event. This
+would have left validated-but-unopenable patches silently stuck forever with no failure
+signal. Fixed by moving both checks inside the `try` block so every failure path —
+including ones that fail before any GitHub API call is made — hits the same
+catch-and-mark-failed logic. Re-verified after the fix: `patches.status` correctly
+transitions to `'failed'` on the very first attempt, and the `patch.status !== 'passed'`
+guard correctly short-circuits subsequent retries as `UnrecoverableError` (no wasted
+API calls). `npx tsc --noEmit` and `npm run build` both clean after the fix.
+
+**Full cleanup performed after verification:** cascading SQL deletes
+(`patches`→`findings`→`scans`→`repositories`→`users`, scoped to the fixed synthetic
+test-user UUID `e2bc6796-5fbd-44b8-8a97-b447feaea3cf`), `redis-cli DEL` of all
+`bull:aegis-pr-creation:*` keys, deletion of the temporary seed script. Final
+verification: `SELECT COUNT(*) FROM users/repositories/findings/patches` all = 0,
+`/api/system/status` healthy with all 6 queues at 0/0/0/0 and all 5 integrations
+correctly reporting `false`.
+
+**Lesson reinforced yet again, now generalized beyond resets:** the `genspark` remote
+URL used successfully in the *previous* turn (`genspark-d4bfee7d-...`) failed this turn
+with "repository not found" even though no reset had occurred — proving genspark repo
+IDs are scoped to the *conversation/session*, not just vulnerable to resets within a
+session. Fixed by re-deriving the URL from *this* turn's system prompt
+(`genspark-05c3de26-f756-4ce3-b780-74be4d235141`), which then fetched/pushed
+successfully. **Updated rule: re-derive the genspark remote URL from the current
+system prompt at the start of every new session/turn where a genspark push is needed —
+do not assume a URL that worked last turn still works this turn.**
+
 ## Next Step (when work resumes)
 1. ~~Trigger a real end-to-end pipeline run through BullMQ~~ **DONE.**
 2. ~~Write the `aegis-embedding` BullMQ Worker~~ **DONE — implemented (`e7588e7`),
@@ -1071,30 +1158,36 @@ Do not assume a previous session's fix to this "stuck."
    re-analysis confirming resolution with zero regressions) and the failure path (patch
    doesn't apply → build/test correctly skipped/`null`, never fabricated) — see the 8th
    reset incident above.**
-5. Write the PR-creation worker (`aegis-pr-creation` queue, currently zero consumer —
-   **this is the current/next task**): create a branch, commit the validated patch, open
-   a real GitHub PR via Octokit (gated by
-   `isGithubAppConfigured()`/`isGithubOAuthConfigured()` — `IntegrationNotConfiguredError`
-   if neither is set), persist to `pull_requests`, publish `PR_CREATED`.
-6. Then: AWS S3 upload wiring (SDK installed, no upload code yet — snapshot/artifact
-   storage currently stays local-disk-only, logged as such), remaining testing/Docker/
-   CI-CD/documentation deliverables (`docs/ARCHITECTURE.md`, `docs/API.md`, root
-   `README.md`), frontend live-status WebSocket wiring (consuming all the `ScanEvent`
-   types now being published, including `AI_STARTED`/`AI_TOOL_CALL`/`PATCH_GENERATED`),
-   and the "Made by Manish" footer credit — **committing and pushing to git after every
-   ~10 files touched, and BEFORE running any build/rebuild/dev-recover step that could
-   risk a sandbox reset wiping uncommitted work** (proven necessary yet again by both the
-   6th and 8th reset incidents above).
+5. ~~Write the PR-creation worker (`aegis-pr-creation` queue)~~ **DONE — implemented
+   (`4eb83c2`), live-verified end-to-end for the graceful `IntegrationNotConfiguredError`
+   failure path (and a real bug in the failure-handling order was found and fixed by this
+   very test — see milestone above). The 6-stage BullMQ pipeline
+   (ingestion→analysis→embedding→ai-remediation→validation→pr-creation) is now
+   fully implemented end-to-end.**
+6. **Current/next task:** AWS S3 upload wiring (SDK installed, no upload code yet —
+   snapshot/artifact storage currently stays local-disk-only, logged as such), remaining
+   testing/Docker/CI-CD/documentation deliverables (`docs/ARCHITECTURE.md`,
+   `docs/API.md`, root `README.md` — need a full review pass, not verified this
+   session), frontend live-status WebSocket wiring (consuming all the `ScanEvent` types
+   now being published, including `PR_CREATED`), and the "Made by Manish" **frontend UI**
+   footer credit (distinct from the PR-body credit already added — that only satisfies
+   the auto-generated-PR-description instance of this requirement) — **committing and
+   pushing to git after every ~10 files touched, and BEFORE running any build/rebuild/
+   dev-recover step that could risk a sandbox reset wiping uncommitted work** (proven
+   necessary yet again by the 6th, 8th, and 9th reset incidents above).
 7. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
-   manually redo the recovery steps. If a full-project tarball backup is available
-   (uploaded by the user or from `ProjectBackup`), prefer restoring from it over manual
-   recreation when the tarball is more complete than the reset sandbox's remaining state
-   — check `git log --oneline` and file counts in both before deciding.
+   manually redo the recovery steps. If `git status`/`git log` show the on-disk repo is
+   already correct (as in the 9th reset), `dev-recover.sh` alone suffices — do NOT
+   assume a tarball swap is required. Only fall back to a tarball restore if the on-disk
+   git state itself is corrupted/regressed (as in the 8th reset) — check `git log
+   --oneline` and file counts in both before deciding.
 8. **If the `genspark` remote reports a push/fetch conflict or "no such remote" after any
-   reset or restore, first suspect a stale remote URL** — re-derive the correct current
-   session's repo ID from this system prompt's "Genspark Git (auto-backup)" section and
-   `git remote set-url genspark <correct-url>` before assuming it's a real content
-   conflict.
+   reset, restore, OR at the start of any new session/turn, first suspect a stale remote
+   URL** — re-derive the correct current session's repo ID from this system prompt's
+   "Genspark Git (auto-backup)" section and `git remote set-url genspark <correct-url>`
+   before assuming it's a real content conflict. This has now been confirmed to happen
+   even without a reset, purely from starting a new session — always re-check at the
+   start of every turn that needs a genspark push, not just after resets.
 9. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
    `frontend/`, smoke-test via curl (or better, an actual test suite once Phase-appropriate),
    `git add && git commit` with a real descriptive message, push to both `genspark` and
@@ -1106,4 +1199,5 @@ Do not assume a previous session's fix to this "stuck."
     active development — cleanup is deferred until the entire 27-phase project is 100%
     complete. Commit+push after every ~10 files touched — hard ceiling, no exceptions —
     and work at increased pace toward a fully working end-to-end project per the user's
-    explicit instruction this session.
+    explicit instruction this session ("i want the complete project to be completed
+    soon" — reiterated again this turn).

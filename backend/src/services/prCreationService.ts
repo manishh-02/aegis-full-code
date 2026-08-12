@@ -86,29 +86,27 @@ export async function processPrCreationJob(
     throw new UnrecoverableError(`Repository ${finding.repositoryId} not found — cannot process PR-creation job`);
   }
 
-  // Fail fast with a clean, actionable error rather than a deep opaque
-  // Octokit failure if OAuth is not configured server-wide.
-  assertGithubOAuthConfigured();
-
-  const accessToken = await getGithubAccessTokenForUser(repository.ownerId);
-  if (!accessToken) {
-    const message =
-      `No GitHub connection found for repository owner ${repository.ownerId} — ` +
-      `cannot create a pull request. Connect a GitHub account via /api/auth/github first.`;
-    logger.error({ patchId, repositoryId: repository.id }, message);
-    await updatePatchStatus(patchId, 'failed');
-    await publishScanEvent('SCAN_FAILED', finding.scanId, finding.repositoryId, {
-      findingId: finding.id,
-      patchId,
-      stage: 'PR_CREATION',
-      reason: message,
-    });
-    throw new UnrecoverableError(message);
-  }
-
   const branchName = `aegis/fix-${shortId(finding.id)}-${Date.now()}`;
 
   try {
+    // Fail fast with a clean, actionable error rather than a deep opaque
+    // Octokit failure if OAuth is not configured server-wide. This check
+    // (and the access-token lookup below) MUST live inside this try block:
+    // BullMQ will retry the job up to the configured attempt limit, and
+    // every attempt — including ones that fail before any GitHub API call
+    // is made — must still mark the patch 'failed' and publish
+    // SCAN_FAILED once attempts are exhausted, never leaving the patch
+    // stuck at 'passed' with no PR and no failure signal.
+    assertGithubOAuthConfigured();
+
+    const accessToken = await getGithubAccessTokenForUser(repository.ownerId);
+    if (!accessToken) {
+      throw new UnrecoverableError(
+        `No GitHub connection found for repository owner ${repository.ownerId} — ` +
+          `cannot create a pull request. Connect a GitHub account via /api/auth/github first.`
+      );
+    }
+
     logger.info(
       { patchId, findingId: finding.id, repository: repository.fullName, branchName },
       'Starting PR-creation job'
