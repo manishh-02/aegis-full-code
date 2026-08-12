@@ -176,7 +176,10 @@ echo "==> Building backend..."
 if [ -d "$ROOT_DIR/engine" ] && [ -f "$ROOT_DIR/engine/CMakeLists.txt" ]; then
   echo "==> Building C++ analysis engine..."
   mkdir -p "$ROOT_DIR/engine/build"
-  (cd "$ROOT_DIR/engine/build" && cmake .. -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build . -j"$(nproc)")
+  # NOTE: this sandbox has only ~985Mi RAM total. Building the gRPC/protobuf-generated
+  # code with -j"$(nproc)" (2 cores) spawns two cc1plus processes at ~290MB each and
+  # thrashes into swap, hanging for 300s+. Always build single-threaded here.
+  (cd "$ROOT_DIR/engine/build" && cmake .. -DCMAKE_BUILD_TYPE=Release >/dev/null && cmake --build . -j1)
   echo "==> Running engine unit tests..."
   (cd "$ROOT_DIR/engine/build" && ./aegis_core_tests)
 fi

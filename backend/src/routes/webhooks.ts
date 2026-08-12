@@ -25,7 +25,7 @@ type RequestWithRawBody = Request & { rawBody?: Buffer };
  * byte-for-byte match the original payload (key order, whitespace, unicode
  * escaping can all differ) and would make the signature check unreliable.
  */
-function verifyGithubSignature(rawBody: Buffer | undefined, signatureHeader: string | undefined): boolean {
+export function verifyGithubSignature(rawBody: Buffer | undefined, signatureHeader: string | undefined): boolean {
   if (!rawBody || !signatureHeader) return false;
   const expected =
     'sha256=' + crypto.createHmac('sha256', config.GITHUB_WEBHOOK_SECRET).update(rawBody).digest('hex');
