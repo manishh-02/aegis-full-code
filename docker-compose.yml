@@ -1,0 +1,165 @@
+# =============================================================================
+# AEGIS — full-stack local/production-like orchestration
+#
+# Brings up the entire pipeline described in docs/ARCHITECTURE.md as
+# containers on one Docker network:
+#
+#   frontend (nginx, :80) --proxy--> backend (Express+Socket.IO, :4000)
+#                                        |
+#                     +------------------+------------------+
+#                     |                  |                  |
+#                 postgres (D1)      redis (BullMQ)     engine (gRPC, :50051)
+#                     ^                  ^
+#                     |                  |
+#             aegis-ingestion-worker (BullMQ consumer, same image as backend,
+#             different `command:` — runs dist/worker.js, mirrors the
+#             aegis-ingestion-worker PM2 app in ecosystem.config.cjs)
+#
+# This mirrors the required pipeline: GitHub Webhook -> Backend API ->
+# PostgreSQL -> Redis+BullMQ -> Background Worker -> C++ Analysis Engine ->
+# ... -> GitHub PR, with the frontend showing live scan status over
+# WebSockets.
+#
+# Usage:
+#   cp .env.example .env   # fill in real secrets for local testing (never commit)
+#   docker compose up --build
+#
+# NEVER put real secrets in this file or in .env.example — all credentials
+# below are read from the top-level .env file via `env_file`, which is
+# gitignored (see .gitignore). Missing credentials cause the affected
+# integration to fail gracefully with IntegrationNotConfiguredError (HTTP
+# 503), not a fabricated success — see docs/DECISIONS.md.
+# =============================================================================
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: aegis_dev_password
+      POSTGRES_DB: aegis_dev
+    volumes:
+      - aegis_postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegis -d aegis_dev"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - aegis_redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  engine:
+    build:
+      context: ./engine
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      AEGIS_ENGINE_PORT: "50051"
+    ports:
+      - "50051:50051"
+
+  # One-shot migration runner — NOT started automatically by `docker compose
+  # up` (profile: tools). Run explicitly before first boot / after pulling
+  # new migrations:
+  #   docker compose --profile tools run --rm migrate
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    profiles: ["tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://aegis:aegis_dev_password@postgres:5432/aegis_dev
+      PGHOST: postgres
+    # Runs the compiled migration runner (dist/db/migrate.js) — the
+    # backend image's runtime stage only ships production deps (no tsx),
+    # so this must use the built JS output, not `tsx src/db/migrate.ts`.
+    entrypoint: ["node", "dist/db/migrate.js"]
+    command: []
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      engine:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      # Container-network service names override the localhost defaults
+      # used in the sandbox / bare-metal dev setup (see .env.example).
+      DATABASE_URL: postgres://aegis:aegis_dev_password@postgres:5432/aegis_dev
+      PGHOST: postgres
+      REDIS_URL: redis://redis:6379
+      REDIS_HOST: redis
+      ENGINE_GRPC_HOST: engine
+      ENGINE_GRPC_PORT: "50051"
+      BACKEND_PORT: "4000"
+    ports:
+      - "4000:4000"
+    command: ["node", "dist/index.js"]
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      engine:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://aegis:aegis_dev_password@postgres:5432/aegis_dev
+      PGHOST: postgres
+      REDIS_URL: redis://redis:6379
+      REDIS_HOST: redis
+      ENGINE_GRPC_HOST: engine
+      ENGINE_GRPC_PORT: "50051"
+    # Runs the BullMQ background worker (all 6 queues, in-process) instead
+    # of the HTTP API — see backend/src/worker.ts, and the
+    # aegis-ingestion-worker PM2 app in ecosystem.config.cjs which this
+    # mirrors for containerized deployment.
+    command: ["node", "dist/worker.js"]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+
+volumes:
+  aegis_postgres_data:
+  aegis_redis_data:

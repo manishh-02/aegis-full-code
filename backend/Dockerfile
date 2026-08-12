@@ -27,6 +27,12 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json package-lock.json tsconfig.json ./
 COPY src ./src
 RUN npm run build \
+    # `tsc` only emits .js from .ts — it does not copy the raw .sql
+    # migration files, so backend/src/db/migrate.ts (which resolves
+    # MIGRATIONS_DIR relative to its own compiled location) would find an
+    # empty dist/db/migrations/ at runtime without this copy step.
+    && mkdir -p dist/db/migrations \
+    && cp src/db/migrations/*.sql dist/db/migrations/ \
     # Install only production deps into a separate tree, reused by the
     # runtime stage so devDependencies (tsx, typescript, vitest, ...) never
     # ship in the final image.
