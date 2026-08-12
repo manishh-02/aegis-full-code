@@ -1,0 +1,338 @@
+import fsp from 'fs/promises';
+import path from 'path';
+import { UnrecoverableError } from 'bullmq';
+
+import { config } from '../config/env.js';
+import { logger } from '../utils/logger.js';
+import { findPatchById, updatePatchStatus } from '../db/repositories/patchRepository.js';
+import { findFindingById, listFindings, updateFindingStatus } from '../db/repositories/findingRepository.js';
+import { findScanById } from '../db/repositories/scanRepository.js';
+import {
+  createValidationRun,
+  appendValidationRunLog,
+  finishValidationRun,
+} from '../db/repositories/validationRunRepository.js';
+import { applyDiffToWorkdir, copyRepoSnapshot, runSandboxedCommand } from './sandboxRunner.js';
+import { analyzeRepository } from '../grpc/engineClient.js';
+import { publishScanEvent } from '../ws/scanEventBus.js';
+import { prCreationQueue, type ValidationJobData } from '../queues/definitions.js';
+import type { ScanStage } from '../types/domain.js';
+
+/**
+ * Validation-sandbox stage of the Aegis pipeline.
+ *
+ * Real (not mocked) steps, all executed inside the process-isolation
+ * primitives in sandboxRunner.ts:
+ *  1. Look up the patch -> finding -> scan, and the local on-disk snapshot
+ *     path the INGESTION stage recorded (same field analysisService.ts
+ *     already reads — `scan_stages.INGESTION.metadata.localSnapshotPath`).
+ *  2. Copy that snapshot into a FRESH, isolated per-patch working directory
+ *     under `SANDBOX_WORKDIR/validations/<patchId>` — never mutate the
+ *     original analysis snapshot, so a second validation attempt (or the
+ *     PR-creation worker reading the original findings later) is unaffected.
+ *  3. Apply the patch's unified diff with `git apply` inside the sandbox.
+ *     A diff that fails to apply cleanly is a legitimate, honestly-recorded
+ *     validation FAILURE, not an infrastructure error.
+ *  4. Detect the project's real build/test tooling from files actually
+ *     present in the checkout (package.json scripts, CMakeLists.txt,
+ *     requirements.txt/pyproject.toml) and run the corresponding commands
+ *     for real inside the sandbox (network-disabled, CPU/process-limited,
+ *     wall-clock-timeout-bounded). A project with no recognized build
+ *     system records `buildPassed: null` / `testsPassed: null` (skipped,
+ *     never fabricated as passing).
+ *  5. Re-run the real C++ analysis engine (the same gRPC call
+ *     analysisService.ts uses) over the PATCHED tree, and compare its fresh
+ *     findings against the original scan's findings to determine whether
+ *     the target finding is actually resolved and whether any new
+ *     critical/high findings were introduced (a heuristic keyed on
+ *     ruleId+filePath, documented as such below — line numbers legitimately
+ *     shift after a patch, so exact-fingerprint matching is not reliable
+ *     here).
+ *  6. Persist every step's log output to `validation_runs.logs`, set the
+ *     final status, and update `patches.status`
+ *     (`validating` -> `passed` | `failed`). On success, hand off to the
+ *     `aegis-pr-creation` queue — no worker consumes it yet, same
+ *     honestly-incomplete "queue with zero consumer" pattern already used
+ *     for ingestion->analysis->embedding->ai-remediation.
+ */
+
+export interface ValidationResultSummary {
+  validationRunId: string;
+  status: 'passed' | 'failed';
+  buildPassed: boolean | null;
+  testsPassed: boolean | null;
+  resolved: boolean;
+  regression: boolean;
+}
+
+function extractLocalSnapshotPath(stages: ScanStage[]): string | null {
+  const ingestion = stages.find((s) => s.name === 'INGESTION');
+  const p = ingestion?.metadata?.localSnapshotPath;
+  return typeof p === 'string' ? p : null;
+}
+
+interface ProjectCommands {
+  kind: 'node' | 'cmake' | 'python' | 'none';
+  installCmd: string | null;
+  buildCmd: string | null;
+  testCmd: string | null;
+}
+
+/**
+ * Inspects files actually present in the checkout (no assumptions) to pick
+ * real build/test commands. This is intentionally conservative: it only
+ * returns a command when the corresponding manifest/config file exists.
+ */
+async function detectProjectCommands(rootDir: string): Promise<ProjectCommands> {
+  const has = async (relPath: string): Promise<boolean> => {
+    try {
+      await fsp.access(path.join(rootDir, relPath));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (await has('package.json')) {
+    let scripts: Record<string, string> = {};
+    try {
+      const raw = await fsp.readFile(path.join(rootDir, 'package.json'), 'utf-8');
+      scripts = (JSON.parse(raw).scripts as Record<string, string>) ?? {};
+    } catch {
+      scripts = {};
+    }
+    const hasLockfile = await has('package-lock.json');
+    return {
+      kind: 'node',
+      installCmd: hasLockfile ? 'npm ci --no-audit --no-fund' : 'npm install --no-audit --no-fund',
+      buildCmd: scripts.build ? 'npm run build' : null,
+      testCmd: scripts.test ? 'npm test --if-present' : null,
+    };
+  }
+
+  if (await has('CMakeLists.txt')) {
+    return {
+      kind: 'cmake',
+      installCmd: null,
+      buildCmd: 'cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel',
+      testCmd: 'ctest --test-dir build --output-on-failure',
+    };
+  }
+
+  if ((await has('requirements.txt')) || (await has('pyproject.toml'))) {
+    return {
+      kind: 'python',
+      installCmd: (await has('requirements.txt')) ? 'pip install -r requirements.txt' : 'pip install .',
+      buildCmd: null,
+      testCmd: (await has('pytest.ini')) || (await has('pyproject.toml')) ? 'pytest -q' : null,
+    };
+  }
+
+  return { kind: 'none', installCmd: null, buildCmd: null, testCmd: null };
+}
+
+function findingKey(ruleId: string, filePath: string): string {
+  return `${ruleId}::${filePath}`;
+}
+
+export async function processValidationJob(data: ValidationJobData): Promise<ValidationResultSummary> {
+  const { patchId } = data;
+
+  const patch = await findPatchById(patchId);
+  if (!patch) {
+    throw new UnrecoverableError(`Patch ${patchId} not found — cannot process validation job`);
+  }
+  const finding = await findFindingById(patch.findingId);
+  if (!finding) {
+    throw new UnrecoverableError(`Finding ${patch.findingId} not found — cannot process validation job`);
+  }
+  const scan = await findScanById(finding.scanId);
+  if (!scan) {
+    throw new UnrecoverableError(`Scan ${finding.scanId} not found — cannot process validation job`);
+  }
+
+  const originalSnapshotPath = extractLocalSnapshotPath(scan.stages);
+  if (!originalSnapshotPath) {
+    throw new UnrecoverableError(
+      `No local snapshot path recorded for scan ${finding.scanId} — the ingestion stage must have completed successfully.`
+    );
+  }
+
+  const validationRun = await createValidationRun(patchId);
+  await updatePatchStatus(patchId, 'validating');
+  await updateFindingStatus(finding.id, 'validating');
+  await publishScanEvent('VALIDATION_STARTED', finding.scanId, finding.repositoryId, {
+    findingId: finding.id,
+    patchId,
+    validationRunId: validationRun.id,
+  });
+
+  const sandboxDir = path.join(config.SANDBOX_WORKDIR, 'validations', validationRun.id);
+  const log = async (chunk: string) => {
+    logger.info({ validationRunId: validationRun.id, chunk }, 'Validation step');
+    await appendValidationRunLog(validationRun.id, `${chunk}\n`);
+  };
+
+  try {
+    await log(`=== Validation run for patch ${patchId} (finding ${finding.id}: ${finding.title}) ===`);
+    await log(`Copying snapshot ${originalSnapshotPath} -> ${sandboxDir}`);
+    await copyRepoSnapshot(originalSnapshotPath, sandboxDir);
+
+    await log('Applying generated patch diff via git apply');
+    const applyResult = await applyDiffToWorkdir({ workdir: sandboxDir, diff: patch.diff });
+    if (!applyResult.applied) {
+      await log(`Patch did not apply: ${applyResult.reason}`);
+      await finishValidationRun(validationRun.id, {
+        status: 'failed',
+        buildPassed: null,
+        testsPassed: null,
+        analysisRegression: null,
+      });
+      await updatePatchStatus(patchId, 'failed');
+      await updateFindingStatus(finding.id, 'failed');
+      await publishScanEvent('VALIDATION_COMPLETED', finding.scanId, finding.repositoryId, {
+        findingId: finding.id,
+        patchId,
+        validationRunId: validationRun.id,
+        status: 'failed',
+        reason: 'patch_did_not_apply',
+      });
+      return {
+        validationRunId: validationRun.id,
+        status: 'failed',
+        buildPassed: null,
+        testsPassed: null,
+        resolved: false,
+        regression: false,
+      };
+    }
+
+    const commands = await detectProjectCommands(sandboxDir);
+    await log(`Detected project type: ${commands.kind}`);
+
+    let buildPassed: boolean | null = null;
+    let testsPassed: boolean | null = null;
+
+    if (commands.installCmd) {
+      await log(`Installing dependencies: ${commands.installCmd}`);
+      const installResult = await runSandboxedCommand({ command: commands.installCmd, cwd: sandboxDir });
+      await log(`[install exit=${installResult.exitCode} timedOut=${installResult.timedOut}]\n${installResult.stdout}\n${installResult.stderr}`);
+    }
+
+    if (commands.buildCmd) {
+      await log(`Building: ${commands.buildCmd}`);
+      const buildResult = await runSandboxedCommand({ command: commands.buildCmd, cwd: sandboxDir });
+      buildPassed = buildResult.exitCode === 0 && !buildResult.timedOut;
+      await log(`[build exit=${buildResult.exitCode} timedOut=${buildResult.timedOut} passed=${buildPassed}]\n${buildResult.stdout}\n${buildResult.stderr}`);
+    } else {
+      await log('No recognized build command for this project — build step skipped (not fabricated as passing).');
+    }
+
+    if (commands.testCmd) {
+      await log(`Testing: ${commands.testCmd}`);
+      const testResult = await runSandboxedCommand({ command: commands.testCmd, cwd: sandboxDir });
+      testsPassed = testResult.exitCode === 0 && !testResult.timedOut;
+      await log(`[test exit=${testResult.exitCode} timedOut=${testResult.timedOut} passed=${testsPassed}]\n${testResult.stdout}\n${testResult.stderr}`);
+    } else {
+      await log('No recognized test command for this project — test step skipped (not fabricated as passing).');
+    }
+
+    await publishScanEvent('TESTS_COMPLETED', finding.scanId, finding.repositoryId, {
+      findingId: finding.id,
+      patchId,
+      validationRunId: validationRun.id,
+      buildPassed,
+      testsPassed,
+    });
+
+    await log('Re-running C++ analysis engine over the patched tree to check resolution/regressions');
+    const [baselineFindings, freshResult] = await Promise.all([
+      listFindings({ scanId: finding.scanId, limit: 500 }),
+      analyzeRepository({ scanId: finding.scanId, repositoryId: finding.repositoryId, repoPath: sandboxDir }),
+    ]);
+
+    const baselineKeys = new Set(baselineFindings.map((f) => findingKey(f.ruleId, f.filePath)));
+    const freshKeys = new Set(freshResult.findings.map((f) => findingKey(f.ruleId, f.filePath)));
+    const targetKey = findingKey(finding.ruleId, finding.filePath);
+
+    const resolved = !freshKeys.has(targetKey);
+    const newKeys = [...freshKeys].filter((k) => !baselineKeys.has(k));
+    // Heuristic, documented above: a "regression" is any newly-appeared
+    // finding (by ruleId+filePath, since exact line numbers legitimately
+    // shift after a patch) that was not present in the original scan.
+    const regression = newKeys.length > 0;
+
+    await log(
+      `Re-analysis: ${freshResult.findings.length} findings post-patch. Target finding resolved=${resolved}. ` +
+        `New findings introduced=${newKeys.length} (regression=${regression}).`
+    );
+
+    const overallPassed = (buildPassed ?? true) && (testsPassed ?? true) && resolved && !regression;
+    const status: 'passed' | 'failed' = overallPassed ? 'passed' : 'failed';
+
+    await finishValidationRun(validationRun.id, {
+      status,
+      buildPassed,
+      testsPassed,
+      analysisRegression: regression,
+    });
+    await updatePatchStatus(patchId, status);
+    await updateFindingStatus(finding.id, status === 'passed' ? 'resolved' : 'failed');
+
+    await publishScanEvent('VALIDATION_COMPLETED', finding.scanId, finding.repositoryId, {
+      findingId: finding.id,
+      patchId,
+      validationRunId: validationRun.id,
+      status,
+      buildPassed,
+      testsPassed,
+      resolved,
+      regression,
+    });
+
+    if (status === 'passed') {
+      // Hand off to the PR-creation stage. No worker consumes
+      // `aegis-pr-creation` yet — this job will sit `waiting`, exactly like
+      // every other stage's hand-off did before its consumer existed.
+      await prCreationQueue.add('create-pr', { patchId });
+      await log('Validation passed — enqueued aegis-pr-creation job.');
+    }
+
+    logger.info(
+      { patchId, validationRunId: validationRun.id, status, buildPassed, testsPassed, resolved, regression },
+      'Validation job completed'
+    );
+
+    return { validationRunId: validationRun.id, status, buildPassed, testsPassed, resolved, regression };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error({ err, patchId, validationRunId: validationRun.id }, 'Validation job failed');
+    await log(`FATAL: ${message}`);
+    await finishValidationRun(validationRun.id, {
+      status: 'failed',
+      buildPassed: null,
+      testsPassed: null,
+      analysisRegression: null,
+    });
+    await updatePatchStatus(patchId, 'failed');
+    await updateFindingStatus(finding.id, 'failed');
+    await publishScanEvent('SCAN_FAILED', finding.scanId, finding.repositoryId, {
+      findingId: finding.id,
+      patchId,
+      validationRunId: validationRun.id,
+      stage: 'VALIDATION',
+      reason: message,
+    });
+
+    if (err instanceof UnrecoverableError) {
+      throw err;
+    }
+    throw err;
+  } finally {
+    // Clean up the per-run sandbox directory regardless of outcome — the
+    // logs and analysis results are already durably persisted to Postgres.
+    await fsp.rm(sandboxDir, { recursive: true, force: true }).catch((err) => {
+      logger.warn({ err, sandboxDir }, 'Failed to clean up validation sandbox directory');
+    });
+  }
+}

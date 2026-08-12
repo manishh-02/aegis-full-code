@@ -6,6 +6,7 @@ import { createIngestionWorker } from './workers/ingestionWorker.js';
 import { createAnalysisWorker } from './workers/analysisWorker.js';
 import { createEmbeddingWorker } from './workers/embeddingWorker.js';
 import { createAiRemediationWorker } from './workers/aiRemediationWorker.js';
+import { createValidationWorker } from './workers/validationWorker.js';
 import { closeEngineClient } from './grpc/engineClient.js';
 
 /**
@@ -42,6 +43,7 @@ async function main() {
   const analysisWorker = createAnalysisWorker();
   const embeddingWorker = createEmbeddingWorker();
   const aiRemediationWorker = createAiRemediationWorker();
+  const validationWorker = createValidationWorker();
 
   logger.info(
     {
@@ -50,12 +52,13 @@ async function main() {
         analysis: config.QUEUE_CONCURRENCY_ANALYSIS,
         embedding: config.QUEUE_CONCURRENCY_EMBEDDING,
         ai: config.QUEUE_CONCURRENCY_AI,
+        validation: config.QUEUE_CONCURRENCY_VALIDATION,
       },
     },
-    'Aegis background worker process started (consuming: aegis-ingestion, aegis-analysis, aegis-embedding, aegis-ai-remediation)'
+    'Aegis background worker process started (consuming: aegis-ingestion, aegis-analysis, aegis-embedding, aegis-ai-remediation, aegis-validation)'
   );
 
-  const workers = [ingestionWorker, analysisWorker, embeddingWorker, aiRemediationWorker];
+  const workers = [ingestionWorker, analysisWorker, embeddingWorker, aiRemediationWorker, validationWorker];
 
   async function shutdown(signal: string) {
     logger.info({ signal }, 'Worker process shutting down gracefully...');

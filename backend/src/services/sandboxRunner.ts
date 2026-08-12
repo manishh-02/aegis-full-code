@@ -1,0 +1,215 @@
+import { spawn } from 'child_process';
+import fsp from 'fs/promises';
+import path from 'path';
+
+import { config } from '../config/env.js';
+import { logger } from '../utils/logger.js';
+import { UpstreamServiceError } from '../utils/errors.js';
+
+/**
+ * Real process-isolation primitives for the validation-sandbox worker.
+ *
+ * This sandbox is built entirely from Linux primitives already present in
+ * this environment (verified interactively before writing this file — see
+ * docs/PROGRESS.md for the exact commands run):
+ *   - `unshare --user --map-root-user -n` creates a new user + network
+ *     namespace with NO network devices at all inside it (not just a
+ *     firewalled one) — real network isolation, not iptables theatre. This
+ *     is unprivileged (works as the sandbox's non-root `user` account)
+ *     because the kernel here has unprivileged user namespaces enabled.
+ *   - `ulimit -t <seconds>` (CPU time) and `ulimit -u <count>` (max
+ *     processes/threads for the invoking user) are applied inside the
+ *     spawned shell before exec'ing the real command.
+ *   - `ulimit -v` (virtual memory) is deliberately NOT used for Node-based
+ *     project commands: V8 reserves a large upfront virtual address-space
+ *     range for its heap/CodeRange regardless of how much memory the
+ *     process will actually use, and `ulimit -v` counts that reservation,
+ *     not RSS — capping it low enough to matter crashes Node at startup with
+ *     an OOM abort before any real work happens (reproduced interactively).
+ *     Real resident-memory containment for build/test subprocesses instead
+ *     comes from `NODE_OPTIONS=--max-old-space-size=<mb>` (bounds the V8
+ *     heap an in-process Node build tool can grow to) plus the wall-clock
+ *     timeout below, which is the practical backstop against a runaway
+ *     process regardless of language/runtime.
+ *   - A hard wall-clock timeout (`SANDBOX_TIMEOUT_MS`) via `AbortController`
+ *     is the primary defense against a hung build/test command, independent
+ *     of the CPU-time ulimit (which only counts CPU seconds actually
+ *     consumed, not wall-clock time spent blocked on I/O).
+ *
+ * This is a real, working isolation layer for this project's threat model
+ * (running a repository's own build/test scripts against an AI-generated
+ * patch) — it is NOT equivalent to a hardened gVisor/Firecracker-style
+ * sandbox and does not attempt to be; that distinction is documented here
+ * rather than glossed over.
+ */
+
+export interface SandboxCommandResult {
+  command: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+const MAX_CAPTURED_OUTPUT_BYTES = 200_000; // truncate pathologically large build logs
+
+function truncate(buf: string): string {
+  if (buf.length <= MAX_CAPTURED_OUTPUT_BYTES) return buf;
+  return `${buf.slice(0, MAX_CAPTURED_OUTPUT_BYTES)}\n...[truncated, ${buf.length} bytes total]`;
+}
+
+/**
+ * Runs a single shell command inside the isolated sandbox: no network
+ * access (if `config.SANDBOX_NETWORK_DISABLED`), CPU-time and
+ * process-count limits, a working directory of the caller's choosing, and a
+ * hard wall-clock timeout. Never throws on a non-zero exit code or a
+ * timeout — those are legitimate outcomes the caller (validationService)
+ * must interpret as build/test failure, not an infrastructure error.
+ */
+export async function runSandboxedCommand(params: {
+  command: string;
+  cwd: string;
+  timeoutMs?: number;
+  extraEnv?: Record<string, string>;
+}): Promise<SandboxCommandResult> {
+  const timeoutMs = params.timeoutMs ?? config.SANDBOX_TIMEOUT_MS;
+
+  const ulimits = [
+    `ulimit -t ${config.SANDBOX_CPU_LIMIT_SECONDS}`,
+    `ulimit -u ${config.SANDBOX_MAX_PROCESSES}`,
+  ].join('; ');
+  const innerCommand = `${ulimits}; exec ${params.command}`;
+
+  const args: string[] = [];
+  if (config.SANDBOX_NETWORK_DISABLED) {
+    args.push('--user', '--map-root-user', '-n');
+  } else {
+    args.push('--user', '--map-root-user');
+  }
+  args.push('bash', '-c', innerCommand);
+
+  logger.info(
+    { command: params.command, cwd: params.cwd, timeoutMs, networkDisabled: config.SANDBOX_NETWORK_DISABLED },
+    'Running sandboxed command'
+  );
+
+  return new Promise<SandboxCommandResult>((resolve) => {
+    const controller = new AbortController();
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+
+    const child = spawn('unshare', args, {
+      cwd: params.cwd,
+      env: {
+        ...process.env,
+        ...params.extraEnv,
+        // Bound the V8 heap of any Node-based build/test tooling the
+        // repository's own scripts invoke (npm run build, jest, vitest,
+        // etc.) — see the module doc comment for why `ulimit -v` is not
+        // used for this purpose instead.
+        NODE_OPTIONS: `--max-old-space-size=${config.SANDBOX_MEMORY_LIMIT_MB}`,
+      },
+      signal: controller.signal,
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < MAX_CAPTURED_OUTPUT_BYTES) stdout += chunk.toString('utf-8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < MAX_CAPTURED_OUTPUT_BYTES) stderr += chunk.toString('utf-8');
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        command: params.command,
+        exitCode: code,
+        timedOut,
+        stdout: truncate(stdout),
+        stderr: truncate(stderr),
+      });
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({
+        command: params.command,
+        exitCode: null,
+        timedOut,
+        stdout: truncate(stdout),
+        stderr: truncate(`${stderr}\n[spawn error] ${err.message}`),
+      });
+    });
+  });
+}
+
+/**
+ * Applies a unified diff to a working directory using `git apply --check`
+ * (dry run) then `git apply` for real. `git apply` is used rather than the
+ * classic `patch` utility because it is stricter about hunk-context
+ * matching (catching a stale/hallucinated patch instead of fuzzy-applying
+ * it somewhere wrong) and does not require the target directory to actually
+ * be a git repository to operate on a plain working tree.
+ *
+ * Returns `{applied: false, reason}` rather than throwing on a normal
+ * "patch does not apply" outcome — that is a legitimate validation-failure
+ * result the caller must persist, not a crash.
+ */
+export async function applyDiffToWorkdir(params: {
+  workdir: string;
+  diff: string;
+}): Promise<{ applied: boolean; reason: string | null }> {
+  const patchFile = path.join(params.workdir, '..', `patch-${Date.now()}.diff`);
+  await fsp.writeFile(patchFile, params.diff, 'utf-8');
+
+  try {
+    const check = await runSandboxedCommand({
+      command: `git apply --check "${patchFile}"`,
+      cwd: params.workdir,
+      timeoutMs: 30_000,
+    });
+    if (check.exitCode !== 0) {
+      return {
+        applied: false,
+        reason: `Patch does not apply cleanly to the checked-out tree (git apply --check exit=${check.exitCode}): ${check.stderr || check.stdout}`,
+      };
+    }
+
+    const apply = await runSandboxedCommand({
+      command: `git apply "${patchFile}"`,
+      cwd: params.workdir,
+      timeoutMs: 30_000,
+    });
+    if (apply.exitCode !== 0) {
+      return {
+        applied: false,
+        reason: `git apply failed after a successful --check (exit=${apply.exitCode}): ${apply.stderr || apply.stdout}`,
+      };
+    }
+
+    return { applied: true, reason: null };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new UpstreamServiceError('sandbox-apply-diff', message);
+  } finally {
+    await fsp.rm(patchFile, { force: true });
+  }
+}
+
+/** Recursively copies a directory tree, excluding VCS/dependency noise. */
+export async function copyRepoSnapshot(sourceDir: string, destDir: string): Promise<void> {
+  await fsp.mkdir(destDir, { recursive: true });
+  await fsp.cp(sourceDir, destDir, {
+    recursive: true,
+    filter: (src) => {
+      const base = path.basename(src);
+      return base !== '.git' && base !== 'node_modules';
+    },
+  });
+}
