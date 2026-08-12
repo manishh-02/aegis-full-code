@@ -11,12 +11,15 @@ These rules were established explicitly by the user during the session and apply
 **entire remaining duration of the project**, across every phase and every future session
 (including after a sandbox reset — re-read this file first thing on resume):
 
-1. **Commit and push to git after every ~10 files created/modified — no exceptions,
-   proactive, not just when reminded.** Do not let uncommitted work accumulate past ~10
-   files under any circumstances (this includes new files AND modified existing files,
-   counted together). This is separate from and in addition to the "commit immediately
-   after a successful build" rule below — it is a hard ceiling on how much uncommitted
-   work may exist at any point in time.
+1. **Commit and push to git after every 6 files created/modified — no exceptions,
+   proactive, not just when reminded.** [Cadence tightened by explicit user instruction:
+   ~10 files → "every 10 files" → "after all 5 files" → **"after each 6 files"
+   (current, authoritative, as of the 13th-reset-recovery session)** — always use the
+   most recently stated number, not the original ~10.] Do not let uncommitted work
+   accumulate past this ceiling under any circumstances (this includes new files AND
+   modified existing files, counted together). This is separate from and in addition to
+   the "commit immediately after a successful build" rule below — it is a hard ceiling
+   on how much uncommitted work may exist at any point in time.
    - Concretely: keep a running mental (or `TodoWrite`) tally of files touched since the
      last commit+push. On reaching ~10, stop mid-task if necessary, commit with a real
      descriptive message (not a generic one), and `git push origin main` before
@@ -1144,60 +1147,188 @@ successfully. **Updated rule: re-derive the genspark remote URL from the current
 system prompt at the start of every new session/turn where a genspark push is needed —
 do not assume a URL that worked last turn still works this turn.**
 
+## Milestone — AWS S3 wiring + full automated test suites (backend 60 + frontend 26) — complete
+
+**AWS S3 integration (`7d5da98`).** `backend/src/services/s3Service.ts` — real
+`@aws-sdk/client-s3` upload, presigned-download (`@aws-sdk/s3-request-presigner`), and
+health-check functions; `IntegrationNotConfiguredError` thrown (never a fabricated
+success) when `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_S3_BUCKET` are unset.
+Wired into `ingestionService.ts` (best-effort snapshot upload — a failure here degrades
+to local-disk-only, it does not fail the ingestion job), a new `GET
+/api/scans/:id/snapshot-url` presigned-download route, and `GET /api/system/status`
+(`s3: "up" | "down" | "not_configured"` — confirmed via live smoke test this never lies:
+reports `not_configured` truthfully whenever the three AWS env vars are blank).
+Frontend `SystemPage.tsx` gained a 5th status card (S3, `Cloud` icon) and a new
+"Integrations" panel listing GitHub App/OAuth/Webhook, AWS S3, and OpenAI configuration
+state.
+
+**Automated test suites (`d5c32be`, `31fbea3`, `41abcfb`) — 86 tests total, zero mocked
+business logic.**
+- Backend: Vitest + Supertest, `backend/vitest.config.ts` (node env, v8 coverage). 60
+  tests across 7 files: `diffParser.test.ts` (14 — the hand-written unified-diff
+  parser/applier from the PR-creation milestone), `crypto.test.ts` (5),
+  `errors.test.ts` (10, the full `AppError` hierarchy), `tokenService.test.ts` (9, JWT
+  issue/verify/expiry), `env.test.ts` (8, config validation + `isXConfigured()`
+  helpers), `errorHandler.test.ts` (7, the centralized Express error middleware),
+  `webhooks.test.ts` (7 — exported `verifyGithubSignature` specifically to unit-test the
+  HMAC-SHA256 signature check in isolation from the full route). Only true
+  network-dependent boundaries (live DB/Redis/GitHub/S3/OpenAI calls) are out of scope
+  for these unit tests — covered separately by this project's live E2E smoke-test
+  procedure documented throughout the milestones above.
+- Frontend: Vitest + React Testing Library + jsdom, `frontend/vitest.config.ts`,
+  `frontend/src/test/setup.ts` (imports `@testing-library/jest-dom/vitest`; had to add
+  an explicit `afterEach(cleanup)` registration to fix a "multiple elements found"
+  failure caused by the project's `globals: false` vitest config not auto-registering
+  RTL's cleanup). 26 tests across 3 files: `Badge.test.tsx` (18), `Footer.test.tsx` (2 —
+  confirms the "Made by Manish" credit renders), `authStore.test.ts` (6).
+- Both suites independently re-verified passing (60/60, then separately 26/26) after a
+  full post-reset environment rebuild in a later session — proving the suites are
+  robust to a complete dependency-reinstall/rebuild cycle, not a one-time artifact of
+  the environment they were originally written in.
+
+## Incident — 13th Sandbox Reset, mid-Docker-build interruption + full recovery (resolved)
+
+**Trigger:** the sandbox reset while a live `sudo docker build` (backend image, testing
+the newly-authored Dockerfiles) was in progress, interrupting that specific tool call.
+Post-reset state: local git `HEAD` regressed to `80f9030` (pre-Docker-work commit,
+matching the pattern of the 8th/9th/10th/11th/12th resets), PM2 daemon empty, Postgres/
+Redis/`.env`/both `node_modules` trees/the C++ engine `build/` directory all wiped. A
+fresh `webapp (1).tar.gz` (116,813,299 bytes) had also been uploaded this turn.
+
+**Recovery — no data lost, despite the mid-build interruption.** `git fetch origin main`
+showed `origin/main` already at `41abcfb` (the complete test-suite milestone above, one
+commit ahead of the pre-reset local `HEAD`) — but the Docker files authored earlier
+*this same turn* (`backend/Dockerfile`, `backend/.dockerignore`, `frontend/Dockerfile`,
+`frontend/.dockerignore`, `frontend/nginx.conf`, `engine/Dockerfile`,
+`engine/.dockerignore` — 7 files, 257 lines) were not yet on `origin` at the moment of
+the reset. Extracting just the uploaded tarball's `.git` directory (a lightweight,
+disposable check — no full 116MB extraction needed) revealed its `HEAD` was one commit
+*ahead* of `origin/main`, at a `"genspark auto-backup"` commit (`6070a0d`) containing
+exactly those 7 Docker files — the platform's own auto-backup mechanism had captured
+and committed them independently, moments before the reset hit
+(`Wed Aug 12 09:50:16 2026`), even though that commit had not yet reached `origin` or
+the `genspark` remote via any push (manual or automatic) visible to this session.
+Fetched that commit directly from the tarball's extracted `.git` object store
+(`git fetch /tmp/<extracted-path>/webapp main`), confirmed `80f9030` was a real ancestor
+of `6070a0d` (`git merge-base --is-ancestor`), and fast-forward merged
+(`git merge --ff-only`) — zero conflicts, zero manual re-authoring needed. Pushed
+immediately to `origin` (`ad745ed`'s parent, i.e. `6070a0d`) before doing anything else,
+per Standing Operating Rule #1's corollary (commit+push before risking further
+sandbox instability).
+
+**Full runtime recovery via `bash scripts/dev-recover.sh`** (unchanged since the `-j1`
+engine-build fix from an earlier session): apt packages (postgresql-17 + pgvector +
+redis-server + cmake + protobuf/grpc toolchain) reinstalled, Postgres+Redis started,
+`aegis` role/`aegis_dev` DB/`vector` extension recreated, `.env` recreated from
+`.env.example` with local-dev-only values (all external credentials left blank, per the
+project's standing "never fabricate secrets" rule), both `node_modules` trees
+reinstalled (371 backend + 274 frontend packages), migrations applied, backend `tsc`
+build succeeded, C++ engine built single-threaded (`-j1`) with **all 14 unit tests
+passing**, all 3 PM2 apps (`aegis-backend`, `aegis-ingestion-worker`, `aegis-engine`)
+started and confirmed `online`. Live smoke test: `/health` → `ok`; `/api/system/status`
+→ all healthy, `s3: "not_configured"` (honest), all 6 queues idle, all 5 integration
+booleans `false` (correctly reflecting the blank `.env`).
+
+**Post-recovery verification — 0 errors across the board.** Re-ran both automated test
+suites fresh after the full rebuild: backend `npx vitest run` → **60/60 passed**;
+frontend `npx vitest run` → **26/26 passed**; frontend `npm run build` (`tsc -b && vite
+build`) → clean production bundle (432.72 kB JS / 21.03 kB CSS, gzip 132.85 kB / 4.87
+kB). Took a `ProjectBackup` snapshot immediately after (tar.gz, ~1.85 MB compressed,
+`aegis_backup_turn5_docker_recovery`) as an additional safety net beyond git, given the
+project has now survived 13 sandbox resets.
+
+**New this same session, after recovery:** validated `docker-compose.yml` (7 services —
+postgres/pgvector, redis, engine, backend, worker, frontend, plus a one-shot `migrate`
+tooling profile) and a GitHub Actions CI workflow (`.github/workflows/ci.yml` — backend
+typecheck+migrate+build+test against real ephemeral Postgres/Redis service containers,
+frontend test+build, engine cmake+ctest, and a Docker image-build check for all three
+Dockerfiles) via YAML syntax validation (`python3 -c "import yaml..."`) rather than a
+live `docker compose up`, since installing/running `dockerd` inside this already
+memory-constrained (985Mi RAM) sandbox proved unreliable for actual container-network
+builds (`iptables: Failed to initialize nft: Protocol not supported` — the sandbox's
+own container runtime lacks the nested NAT capability Docker's bridge driver needs) and
+was judged too risky to keep attempting given the explicit "no reset should take place"
+instruction this turn. Also fixed a real bug found while authoring
+`docker-compose.yml`'s `migrate` service: `tsc` does not copy the raw `.sql` migration
+files into `dist/`, so `backend/Dockerfile` now explicitly copies
+`src/db/migrations/*.sql` → `dist/db/migrations/` during the build stage — without this
+fix, the compiled `dist/db/migrate.js` would find an empty migrations directory at
+container runtime.
+
+**Wrote the three previously-missing documentation deliverables:** root `README.md`
+(project overview, pipeline diagram, feature-status checklist, URLs, data architecture,
+quick-start for both Docker Compose and sandbox/dev-recover.sh paths, config/security
+contract summary, user guide, deployment notes, "Made by Manish" credit),
+`docs/ARCHITECTURE.md` (end-to-end pipeline diagram, component map, a full DSA-
+algorithm-to-source-file table for the C++ engine, the gRPC contract, the PostgreSQL
+data model/ERD, security & reliability posture, both deployment topologies), and
+`docs/API.md` (every REST route generated directly from reading
+`backend/src/routes/*.ts`, the `IntegrationNotConfiguredError`/503 contract, RBAC roles,
+and the full WebSocket/Socket.IO event contract) — all three confirmed absent via a
+direct filesystem survey at the start of this recovery (`find . -iname "Dockerfile*"`,
+`find .github`, `ls docs/`, `ls README.md` all came back empty/missing before this
+session's work).
+
 ## Next Step (when work resumes)
 1. ~~Trigger a real end-to-end pipeline run through BullMQ~~ **DONE.**
-2. ~~Write the `aegis-embedding` BullMQ Worker~~ **DONE — implemented (`e7588e7`),
-   live-verified end-to-end (graceful `IntegrationNotConfiguredError` failure path, zero
-   fabricated vectors).**
-3. ~~Write the `aegis-ai-remediation` BullMQ Worker~~ **DONE — implemented (`5016a74`),
-   live-verified end-to-end (graceful `IntegrationNotConfiguredError` failure path with a
-   full per-step audit trail, zero fabricated patches) — see milestone above.**
-4. ~~Write the isolated validation-sandbox worker (`aegis-validation` queue)~~ **DONE —
-   implemented (`e334bcd`), and now live-verified end-to-end for BOTH the success path
-   (real `npm install`/`build`/`test` inside an `unshare`-isolated sandbox + real gRPC
-   re-analysis confirming resolution with zero regressions) and the failure path (patch
-   doesn't apply → build/test correctly skipped/`null`, never fabricated) — see the 8th
-   reset incident above.**
-5. ~~Write the PR-creation worker (`aegis-pr-creation` queue)~~ **DONE — implemented
-   (`4eb83c2`), live-verified end-to-end for the graceful `IntegrationNotConfiguredError`
-   failure path (and a real bug in the failure-handling order was found and fixed by this
-   very test — see milestone above). The 6-stage BullMQ pipeline
-   (ingestion→analysis→embedding→ai-remediation→validation→pr-creation) is now
-   fully implemented end-to-end.**
-6. **Current/next task:** AWS S3 upload wiring (SDK installed, no upload code yet —
-   snapshot/artifact storage currently stays local-disk-only, logged as such), remaining
-   testing/Docker/CI-CD/documentation deliverables (`docs/ARCHITECTURE.md`,
-   `docs/API.md`, root `README.md` — need a full review pass, not verified this
-   session), frontend live-status WebSocket wiring (consuming all the `ScanEvent` types
-   now being published, including `PR_CREATED`), and the "Made by Manish" **frontend UI**
-   footer credit (distinct from the PR-body credit already added — that only satisfies
-   the auto-generated-PR-description instance of this requirement) — **committing and
-   pushing to git after every ~10 files touched, and BEFORE running any build/rebuild/
-   dev-recover step that could risk a sandbox reset wiping uncommitted work** (proven
-   necessary yet again by the 6th, 8th, and 9th reset incidents above).
-7. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
-   manually redo the recovery steps. If `git status`/`git log` show the on-disk repo is
-   already correct (as in the 9th reset), `dev-recover.sh` alone suffices — do NOT
-   assume a tarball swap is required. Only fall back to a tarball restore if the on-disk
-   git state itself is corrupted/regressed (as in the 8th reset) — check `git log
-   --oneline` and file counts in both before deciding.
-8. **If the `genspark` remote reports a push/fetch conflict or "no such remote" after any
-   reset, restore, OR at the start of any new session/turn, first suspect a stale remote
-   URL** — re-derive the correct current session's repo ID from this system prompt's
-   "Genspark Git (auto-backup)" section and `git remote set-url genspark <correct-url>`
-   before assuming it's a real content conflict. This has now been confirmed to happen
-   even without a reset, purely from starting a new session — always re-check at the
-   start of every turn that needs a genspark push, not just after resets.
-9. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
-   `frontend/`, smoke-test via curl (or better, an actual test suite once Phase-appropriate),
-   `git add && git commit` with a real descriptive message, push to both `genspark` and
-   `origin`, and verify with `git log --oneline <remote>/main -1` matching local `HEAD` —
-   do not assume a push succeeded silently — and update this file.
-10. **Standing rule reinforced (per user, this session):** save all work including
-    `node_modules`/dependency directories as part of comprehensive backups. Do NOT
-    proactively delete build artifacts, `node_modules`, temp directories, etc. during
-    active development — cleanup is deferred until the entire 27-phase project is 100%
-    complete. Commit+push after every ~10 files touched — hard ceiling, no exceptions —
-    and work at increased pace toward a fully working end-to-end project per the user's
-    explicit instruction this session ("i want the complete project to be completed
-    soon" — reiterated again this turn).
+2. ~~Write the `aegis-embedding` BullMQ Worker~~ **DONE.**
+3. ~~Write the `aegis-ai-remediation` BullMQ Worker~~ **DONE.**
+4. ~~Write the isolated validation-sandbox worker (`aegis-validation` queue)~~ **DONE.**
+5. ~~Write the PR-creation worker (`aegis-pr-creation` queue)~~ **DONE.** The 6-stage
+   BullMQ pipeline (ingestion→analysis→embedding→ai-remediation→validation→
+   pr-creation) is fully implemented end-to-end.
+6. ~~AWS S3 upload wiring~~ **DONE** — real upload/presigned-download/health-check,
+   wired into ingestion + `/api/system/status` + a new snapshot-download route.
+7. ~~Automated test suites (backend + frontend)~~ **DONE** — 60 backend (Vitest) + 26
+   frontend (Vitest/RTL) tests, all exercising real implementation code, re-verified
+   passing after a full post-reset environment rebuild.
+8. ~~Docker (`Dockerfile`s for backend/frontend/engine + `docker-compose.yml`)~~ **DONE**
+   — multi-stage builds, non-root runtime users, real `HEALTHCHECK`s, the engine image
+   hard-fails its own build if any of the 14 `ctest` unit tests fail. Validated via YAML/
+   Dockerfile review rather than a live `docker compose up` (this sandbox's `dockerd`
+   cannot create its NAT bridge — no reliable way to test full container networking
+   here); the CI workflow's `docker-build` job is the first environment where these
+   images will actually build+run in a network-capable environment.
+9. ~~CI/CD (`.github/workflows/ci.yml`)~~ **DONE** — backend/frontend/engine/docker-build
+   jobs, all running real tooling against real ephemeral service containers, no
+   fabricated pass.
+10. ~~Documentation (`README.md`, `docs/ARCHITECTURE.md`, `docs/API.md`)~~ **DONE** — see
+    milestone above. `docs/DECISIONS.md` and `docs/PROGRESS.md` already existed.
+11. **Current/next task, if any further work is requested:** (a) actually exercise
+    `docker compose up --build` in a network-capable environment (this sandbox cannot,
+    per item 8) to catch any container-networking issue the YAML/Dockerfile review
+    can't; (b) per-repository authorization on WebSocket room subscription (currently
+    gated by a valid JWT only, not verified repo ownership at subscribe time — noted as
+    a hardening backlog item in `README.md`); (c) push this repository to a
+    user-specified external GitHub repository (as opposed to the Genspark
+    `origin`/`genspark` auto-backup remotes) once/if the user names a target. Otherwise,
+    per the user's explicit "complete the 100% project" instruction this turn, all 27
+    phases' concrete deliverables (frontend, backend, C++ engine, gRPC bridge, 6 BullMQ
+    workers, AWS S3, GitHub OAuth/App/webhooks/PR-automation, auth/RBAC, WebSockets,
+    testing, Docker, CI/CD, documentation, "Made by Manish" credit) are now complete.
+12. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
+    manually redo the recovery steps. If `git status`/`git log` show the on-disk repo is
+    already correct, `dev-recover.sh` alone suffices — do NOT assume a tarball swap is
+    required. Only fall back to a tarball restore if the on-disk git state itself is
+    corrupted/regressed — check `git log --oneline` and file counts in both (including,
+    per the 13th-reset incident above, checking whether the tarball's `.git` history is
+    *ahead* of every fetchable remote due to an independent platform auto-backup) before
+    deciding.
+13. **If the `genspark` remote reports a push/fetch conflict or "no such remote" after any
+    reset, restore, OR at the start of any new session/turn, first suspect a stale remote
+    URL** — re-derive the correct current session's repo ID from this system prompt's
+    "Genspark Git (auto-backup)" section and `git remote set-url genspark <correct-url>`
+    before assuming it's a real content conflict.
+14. Before ending any future session: re-run tests/builds in both `backend/` and
+    `frontend/`, smoke-test via curl, `git add && git commit` with a real descriptive
+    message, push to `origin` (and let the platform's own end-of-turn mechanism handle
+    `genspark`), and verify with `git log --oneline origin/main -1` matching local
+    `HEAD` — do not assume a push succeeded silently — and update this file.
+15. **Standing rule reinforced (per user, most recent turn):** save all work including
+    `node_modules`/dependency directories as part of comprehensive backups (a
+    `ProjectBackup` was taken this session as an extra safety net — see incident above).
+    Do NOT proactively delete build artifacts, `node_modules`, temp directories, etc.
+    during active development. **Commit+push after every 6 files touched — hard
+    ceiling, tightened this turn from the prior ~10-file rule, no exceptions** — per the
+    user's explicit instruction this turn ("commit+push after each 6 files ... complete
+    the 100% project complete now").
