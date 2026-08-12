@@ -1,0 +1,34 @@
+# =============================================================================
+# Root-level .dockerignore — applies to the backend/worker/migrate Docker
+# build context, which is the REPO ROOT (see docker-compose.yml). Keeps the
+# build context small and avoids ever leaking secrets or the git history
+# into build layers.
+#
+# NOTE: frontend/ and engine/ have their own .dockerignore files that apply
+# when THEIR services build with `context: ./frontend` / `context: ./engine`
+# respectively — this file only governs the repo-root-context builds.
+# =============================================================================
+
+.git
+**/node_modules
+**/dist
+**/build
+**/build_debug
+**/build-*
+**/cmake-build-*
+*.log
+npm-debug.log*
+.env
+.env.*
+!.env.example
+**/coverage
+**/*.test.ts
+**/*.test.tsx
+
+# Keep engine/proto (needed by backend/worker images) but exclude the rest
+# of the C++ engine source tree from the repo-root build context — it is
+# irrelevant to the Node.js backend/worker/migrate images and only slows
+# down the build context transfer.
+engine/src
+engine/tests
+engine/CMakeLists.txt

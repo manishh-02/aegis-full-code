@@ -7,25 +7,35 @@
 # service (`node dist/index.js` vs `node dist/worker.js`). This mirrors the
 # two PM2 apps defined in ecosystem.config.cjs for local/sandbox development.
 #
+# IMPORTANT — build context is the REPO ROOT (see docker-compose.yml's
+# `build.context: .` + `build.dockerfile: backend/Dockerfile`), NOT
+# `./backend`. This is required because backend/src/grpc/engineClient.ts
+# loads the gRPC contract straight off disk at runtime via a path relative
+# to its own compiled location (resolves to /engine/proto/analysis.proto
+# inside the image, mirroring the sandbox layout where engine/ is a sibling
+# of backend/). Building from `./backend` alone cannot see `../engine`, so
+# the proto file is copied in explicitly from the repo-root context below.
+#
 # Multi-stage build:
 #   1. deps    — install full (dev+prod) node_modules for compiling TS
 #   2. build   — run `tsc` to produce dist/
-#   3. runtime — copy only production node_modules + compiled dist/, run as
-#                a non-root user, no compiler / source / dev deps present
+#   3. runtime — copy only production node_modules + compiled dist/ + the
+#                engine/proto contract, run as a non-root user, no compiler
+#                / source / dev deps present
 # =============================================================================
 
 # ---- Stage 1: dependencies -------------------------------------------------
 FROM node:20-slim AS deps
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY backend/package.json backend/package-lock.json ./
 RUN npm ci
 
 # ---- Stage 2: build (TypeScript -> JavaScript) -----------------------------
 FROM node:20-slim AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
-COPY package.json package-lock.json tsconfig.json ./
-COPY src ./src
+COPY backend/package.json backend/package-lock.json backend/tsconfig.json ./
+COPY backend/src ./src
 RUN npm run build \
     # `tsc` only emits .js from .ts — it does not copy the raw .sql
     # migration files, so backend/src/db/migrate.ts (which resolves
@@ -48,7 +58,13 @@ RUN groupadd --system aegis && useradd --system --gid aegis --home /app aegis
 
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY package.json ./
+COPY backend/package.json ./
+
+# engineClient.ts resolves the gRPC contract as a sibling of backend/ at
+# runtime (relative to dist/grpc/) — inside the image that resolves to
+# /engine/proto/analysis.proto. Copy just the .proto file (not the whole
+# engine/ source tree) to satisfy that.
+COPY engine/proto/analysis.proto /engine/proto/analysis.proto
 
 USER aegis
 
