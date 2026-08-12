@@ -1332,3 +1332,81 @@ session's work).
     ceiling, tightened this turn from the prior ~10-file rule, no exceptions** — per the
     user's explicit instruction this turn ("commit+push after each 6 files ... complete
     the 100% project complete now").
+
+## Milestone — 14th sandbox reset recovery + live `docker compose up` full-stack verification + WebSocket verification + GitHub push attempt (this session)
+
+- **14th reset**: `/home/user/webapp` was fully wiped again (empty git repo, no PM2, no
+  Postgres/Redis) between turns. Recovered with zero data loss purely from the
+  re-uploaded `webapp.tar.gz` this time — its bundled `.git` history already contained
+  `HEAD=13cd06e` matching `origin/main` exactly (no tarball-ahead-of-remote case this
+  time, unlike the 13th reset). Extracted the tarball under `/home/user` (NOT `/tmp` —
+  `/tmp` is a small 493Mi tmpfs and a first extraction attempt there failed with
+  "No space left on device"; the real root filesystem has ~20G free), moved the
+  extracted `webapp/` into place, then ran `scripts/dev-recover.sh` to rebuild
+  Postgres/Redis/pgvector/`.env`/both `node_modules` trees/engine build/PM2. All 100
+  automated tests (60 backend + 26 frontend + 14 engine) passed immediately after
+  recovery, confirming zero regression.
+- **Docker daemon actually got running this session** (previously deferred as a known
+  limitation): `docker.io` + a manually-fetched `docker-compose` v2.29.7 binary (apt has
+  no `docker-compose-plugin` package on this Debian release) were installed fresh. The
+  daemon failed to init its NAT bridge under the default `iptables-nft` alternative
+  (`Failed to initialize nft: Protocol not supported`) exactly as in the prior session's
+  aborted attempt — but this time we found the actual fix:
+  `update-alternatives --set iptables /usr/sbin/iptables-legacy` (and the ip6tables
+  equivalent) BEFORE starting `dockerd`. With legacy iptables, `dockerd` started clean,
+  pulled `hello-world` over the real network, and normal bridge networking worked for
+  the rest of the session. **This is the durable fix for future sessions — always switch
+  to iptables-legacy before starting dockerd in this sandbox.**
+- **`docker compose build` (all 6 services) succeeded** — postgres/redis pulled,
+  engine/backend/worker/frontend built. The engine image's hard `ctest` gate passed.
+- **Found and fixed a second real bug during live `docker compose up`**: the
+  backend/worker containers crash-looped with `ENOENT: /engine/proto/analysis.proto`.
+  Root cause: `backend/src/grpc/engineClient.ts` resolves the gRPC contract as a sibling
+  of `backend/` at runtime (`../../../engine/proto/analysis.proto` relative to its own
+  compiled location) — true in the sandbox/PM2 layout, but the backend/worker/migrate
+  Docker images were built with `context: ./backend`, so `engine/` was never inside the
+  build context and never got copied in. Fixed by changing all three services'
+  `docker-compose.yml` build context to the repo root (`context: .`, explicit
+  `dockerfile: backend/Dockerfile`), adding a root `.dockerignore`, and adding an
+  explicit `COPY engine/proto/analysis.proto /engine/proto/analysis.proto` to
+  `backend/Dockerfile`'s runtime stage. Rebuilt — zero restart loops afterward.
+- **Full live verification after the fix, all real (no mocks)**:
+  - `docker compose --profile tools run --rm migrate` applied `0001_initial_schema`
+    against the containerized Postgres successfully.
+  - `docker compose up -d` — all 6 containers (`postgres`, `redis`, `engine`, `backend`,
+    `worker`, `frontend`) reached healthy/running.
+  - `curl http://localhost:4000/health`, `/api/system/status`, `http://localhost:8080/`
+    (nginx), `http://localhost:8080/health` and `/api/system/status` (nginx→backend
+    proxy) — all succeeded, `/api/system/status` correctly reports all unconfigured
+    integrations as `false`/`not_configured` (no fabricated success).
+  - **Real authenticated WebSocket test**: minted a JWT signed with the actual
+    container `JWT_SECRET`, used a throwaway `socket.io-client` (installed with
+    `--no-save`, then uninstalled — not a persisted dependency) and a new ad-hoc script
+    `backend/scripts/dev/ws_smoke_test.cjs` to open a real Socket.IO connection over the
+    `websocket` transport (not just polling) both **directly to the backend** and
+    **through the nginx-proxied frontend** — both connected, authenticated, and
+    round-tripped a `subscribe:repo` event with zero errors.
+  - Committed as `b1fe12e` and pushed to `origin` (Genspark backup remote) successfully.
+- **GitHub push attempt (partially blocked — needs user action)**: `setup_github_environment`
+  succeeded and revealed the user's actual configured target repo:
+  `https://github.com/manishh-02/aegis` (GitHub App user `manishh-02`). Added a
+  `github` remote and pushed — **rejected by GitHub**: *"refusing to allow a GitHub App
+  to create or update workflow `.github/workflows/ci.yml` without `workflows`
+  permission."* This is a GitHub App installation permission the user must grant
+  (Settings → Applications → the Genspark/Claude GitHub App → Repository permissions →
+  set "Workflows" to Read & write), not something fixable from the sandbox. Push to
+  `origin` (Genspark backup) succeeded regardless, so no work is at risk.
+- After validation, tore down the Docker stack (`docker compose down`) and restored the
+  native PM2 + system Postgres/Redis dev setup — re-verified all 100 tests pass and
+  `/health` is up natively again, so the sandbox is left in the normal dev-ready state.
+
+### Next Step (when work resumes)
+
+1. **User action required to finish the GitHub push**: grant the GitHub App "Workflows"
+   read/write permission for `manishh-02/aegis`, then re-run `git push github main` from
+   `/home/user/webapp` (or ask the agent to do it) — everything else about the push will
+   succeed immediately since it was only the workflow-file permission that was rejected.
+2. Everything else the user asked for this turn (unzip+restore, live `docker compose up`
+   full-stack validation, real WebSocket validation) is DONE and verified with 0 errors.
+3. Optional hardening still open from before: WebSocket per-repository authorization
+   (currently gated only by a valid JWT, not verified against actual repo ownership).
