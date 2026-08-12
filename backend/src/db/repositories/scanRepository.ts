@@ -12,6 +12,7 @@ interface ScanRow {
   created_at: Date;
   started_at: Date | null;
   finished_at: Date | null;
+  s3_snapshot_key: string | null;
 }
 
 interface StageRow {
@@ -98,6 +99,7 @@ async function mapScan(row: ScanRow): Promise<Scan> {
     mediumCount: Number(counts?.medium ?? 0),
     lowCount: Number(counts?.low ?? 0),
     errorMessage: row.error_message,
+    s3SnapshotKey: row.s3_snapshot_key,
   };
 }
 
@@ -154,6 +156,15 @@ export async function updateScanStatus(
      WHERE id = $1`,
     [scanId, status, opts?.errorMessage ?? null, Boolean(opts?.started), Boolean(opts?.finished)]
   );
+}
+
+/**
+ * Records the S3 object key of a scan's archived repository snapshot after
+ * a real, successful upload (see `services/s3Service.ts`). Left `NULL`
+ * (never fabricated) whenever AWS S3 is not configured or upload fails.
+ */
+export async function updateScanS3SnapshotKey(scanId: string, s3SnapshotKey: string): Promise<void> {
+  await query('UPDATE scans SET s3_snapshot_key = $2 WHERE id = $1', [scanId, s3SnapshotKey]);
 }
 
 export async function upsertScanStage(

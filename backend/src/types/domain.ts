@@ -95,6 +95,9 @@ export interface Scan {
   mediumCount: number;
   lowCount: number;
   errorMessage: string | null;
+  /** S3 object key of the archived repository snapshot, or null if AWS S3
+   *  is not configured / upload has not happened (local-disk-only). */
+  s3SnapshotKey: string | null;
 }
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
@@ -168,6 +171,9 @@ export interface SystemStatus {
     { active: number; waiting: number; failed: number; completed: number }
   >;
   engine: 'up' | 'down';
+  /** Live-checked S3 bucket reachability (HeadBucket), distinct from
+   *  `integrations.awsS3` which only means "credentials are present". */
+  s3: 'up' | 'down' | 'not_configured';
   uptimeSeconds: number;
   integrations: {
     githubApp: boolean;

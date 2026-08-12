@@ -180,7 +180,15 @@ export interface SystemStatus {
   redis: 'up' | 'down';
   queues: Record<string, { active: number; waiting: number; failed: number; completed: number }>;
   engine: 'up' | 'down';
+  s3: 'up' | 'down' | 'not_configured';
   uptimeSeconds: number;
+  integrations: {
+    githubApp: boolean;
+    githubOAuth: boolean;
+    githubWebhook: boolean;
+    awsS3: boolean;
+    openAi: boolean;
+  };
 }
 
 // ---- WebSocket event contract ----

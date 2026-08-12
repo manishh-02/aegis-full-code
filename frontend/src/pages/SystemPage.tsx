@@ -1,8 +1,19 @@
-import { Loader2, Database, Server, Cpu, Layers } from 'lucide-react';
+import { Loader2, Database, Server, Cpu, Layers, Cloud } from 'lucide-react';
 import { useSystemStatus } from '../lib/queries';
 
 function StatusDot({ up }: { up: boolean }) {
   return <span className={`w-2 h-2 rounded-full ${up ? 'bg-success' : 'bg-danger'}`} />;
+}
+
+function IntegrationRow({ label, ok }: { label: string; ok: boolean }) {
+  return (
+    <div className="flex items-center justify-between px-3 py-2 rounded-md bg-base-800">
+      <span className="text-sm text-slate-300">{label}</span>
+      <span className={`text-xs font-mono-num ${ok ? 'text-success' : 'text-slate-500'}`}>
+        {ok ? 'configured' : 'not configured'}
+      </span>
+    </div>
+  );
 }
 
 export function SystemPage() {
@@ -54,6 +65,28 @@ export function SystemPage() {
             <span className="text-sm text-slate-300">C++ Engine</span>
           </div>
           <StatusDot up={status.engine === 'up'} />
+        </div>
+        <div className="aegis-card p-4 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Cloud size={16} className="text-slate-500" />
+            <span className="text-sm text-slate-300">AWS S3</span>
+          </div>
+          {status.s3 === 'not_configured' ? (
+            <span className="text-xs text-slate-500">n/a</span>
+          ) : (
+            <StatusDot up={status.s3 === 'up'} />
+          )}
+        </div>
+      </div>
+
+      <div className="aegis-card p-4">
+        <h2 className="text-sm font-semibold text-slate-200 mb-3">Integrations</h2>
+        <div className="space-y-2">
+          <IntegrationRow label="GitHub App" ok={status.integrations.githubApp} />
+          <IntegrationRow label="GitHub OAuth" ok={status.integrations.githubOAuth} />
+          <IntegrationRow label="GitHub Webhook" ok={status.integrations.githubWebhook} />
+          <IntegrationRow label="AWS S3" ok={status.integrations.awsS3} />
+          <IntegrationRow label="OpenAI" ok={status.integrations.openAi} />
         </div>
       </div>
 

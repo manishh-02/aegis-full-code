@@ -5,6 +5,7 @@ import { checkRedisHealth } from '../queues/redis.js';
 import { getQueueMetrics } from '../queues/definitions.js';
 import { getIntegrationStatus } from '../config/env.js';
 import { checkEngineHealth } from '../grpc/engineClient.js';
+import { checkS3Connectivity } from '../services/s3Service.js';
 import type { SystemStatus } from '../types/domain.js';
 
 export const systemRouter = Router();
@@ -26,11 +27,12 @@ const startedAt = Date.now();
  */
 systemRouter.get('/status', optionalAuth, async (_req, res, next) => {
   try {
-    const [databaseUp, redisUp, queues, engineHealth] = await Promise.all([
+    const [databaseUp, redisUp, queues, engineHealth, s3Status] = await Promise.all([
       checkDatabaseHealth(),
       checkRedisHealth(),
       getQueueMetrics(),
       checkEngineHealth(),
+      checkS3Connectivity(),
     ]);
 
     const status: SystemStatus = {
@@ -39,6 +41,7 @@ systemRouter.get('/status', optionalAuth, async (_req, res, next) => {
       redis: redisUp ? 'up' : 'down',
       queues,
       engine: engineHealth.ok ? 'up' : 'down',
+      s3: s3Status,
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
       integrations: getIntegrationStatus(),
     };

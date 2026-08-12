@@ -6,13 +6,19 @@ import { UnrecoverableError } from 'bullmq';
 
 import { config, isAwsS3Configured } from '../config/env.js';
 import { logger } from '../utils/logger.js';
-import { findScanById, updateScanStatus, upsertScanStage } from '../db/repositories/scanRepository.js';
+import {
+  findScanById,
+  updateScanStatus,
+  updateScanS3SnapshotKey,
+  upsertScanStage,
+} from '../db/repositories/scanRepository.js';
 import { findRepositoryById, updateRepositoryStats } from '../db/repositories/repositoryRepository.js';
 import { getGithubAccessTokenForUser } from '../db/repositories/githubConnectionRepository.js';
 import { query } from '../db/pool.js';
 import { publishScanEvent } from '../ws/scanEventBus.js';
 import { analysisQueue, type IngestionJobData } from '../queues/definitions.js';
 import { IntegrationNotConfiguredError } from '../utils/errors.js';
+import { uploadSnapshotArchive } from './s3Service.js';
 
 /**
  * Ingestion stage of the Aegis pipeline.
@@ -36,11 +42,16 @@ import { IntegrationNotConfiguredError } from '../utils/errors.js';
  *     worker existed. This is the same honestly-incomplete pattern already
  *     documented in docs/PROGRESS.md, one stage further along.
  *
- * AWS S3 is NOT wired yet (tracked separately in docs/PROGRESS.md). Until it
- * is, the extracted snapshot stays on local disk only, and its path is
- * recorded in `scan_stages.metadata` (a free-form JSONB column) rather than
- * the schema's `scans.s3_snapshot_key` column, which stays NULL. This is
- * intentional and logged — never silently pretended to be uploaded.
+ * AWS S3 archival (real, via `services/s3Service.ts`): the raw downloaded
+ * tarball is uploaded to S3 under `snapshots/{repositoryId}/{scanId}/
+ * source.tar.gz` BEFORE local extraction, and the resulting object key is
+ * persisted to `scans.s3_snapshot_key` on success. This is genuinely
+ * best-effort: if `AWS_REGION`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/
+ * `AWS_S3_BUCKET` are not all configured, or if a configured upload
+ * genuinely fails (network/auth/bucket error), the ingestion job still
+ * succeeds using the local-disk extraction (`scan_stages.INGESTION.metadata
+ * .localSnapshotPath`) that every downstream stage already reads — nothing
+ * is ever silently pretended to have been uploaded.
  */
 
 const DIRECTORY_IGNORE_LIST = new Set([
@@ -248,6 +259,29 @@ export async function processIngestionJob(data: IngestionJobData): Promise<Inges
       destArchivePath: archivePath,
     });
 
+    // Upload the raw downloaded archive to S3 BEFORE extracting/deleting it
+    // locally, so the durable artifact is the exact byte-for-byte tarball
+    // GitHub served, not a re-packed copy. Best-effort-but-honest: if S3 is
+    // not configured, this is skipped and logged (never fabricated); if S3
+    // IS configured but the upload genuinely fails (network/auth/bucket
+    // error), that failure is logged but does NOT fail the whole ingestion
+    // job — the snapshot simply falls back to local-disk-only, exactly as
+    // it always has, and `scans.s3_snapshot_key` stays NULL.
+    let s3SnapshotKey: string | null = null;
+    if (isAwsS3Configured()) {
+      try {
+        s3SnapshotKey = await uploadSnapshotArchive({ scanId, repositoryId, archivePath });
+        await updateScanS3SnapshotKey(scanId, s3SnapshotKey);
+      } catch (s3Err) {
+        logger.error(
+          { err: s3Err, scanId, repositoryId },
+          'S3 snapshot upload failed — continuing with local-disk-only storage for this scan'
+        );
+      }
+    } else {
+      logger.info({ scanId }, 'AWS S3 not configured — snapshot stays on local disk only');
+    }
+
     await upsertScanStage(scanId, 'INGESTION', { progress: 40, message: 'Extracting snapshot' });
 
     // GitHub tarballs wrap everything in a single top-level
@@ -275,22 +309,11 @@ export async function processIngestionJob(data: IngestionJobData): Promise<Inges
       [repositoryId, commitSha, branch, null]
     );
 
-    if (isAwsS3Configured()) {
-      // AWS S3 client wiring is a separate, not-yet-implemented milestone
-      // (tracked in docs/PROGRESS.md). We deliberately do NOT pretend to
-      // upload here even though credentials are present — only log that the
-      // snapshot remains local until that integration is built.
-      logger.info(
-        { scanId },
-        'AWS S3 credentials are configured but S3 upload code does not exist yet — snapshot stays on local disk only'
-      );
-    }
-
     await upsertScanStage(scanId, 'INGESTION', {
       status: 'completed',
       progress: 100,
       message: `Ingested ${stats.fileCount} files (${stats.linesOfCode} lines)`,
-      metadata: { localSnapshotPath: extractDir },
+      metadata: { localSnapshotPath: extractDir, s3SnapshotKey },
       finished: true,
     });
     await publishScanEvent('INGESTION_COMPLETED', scanId, repositoryId, {
