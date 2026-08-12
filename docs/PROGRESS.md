@@ -940,6 +940,123 @@ failure-state persistence with a full per-step audit trail is genuinely wired en
 A real successful patch-generation run (with a real `OPENAI_API_KEY`) remains unverified
 in this sandbox, correctly, since fabricating that key is against policy.
 
+## Incident — 8th Sandbox Reset (stale local HEAD, not data loss) + Tarball Recovery + Live `aegis-validation` E2E Verification (resolved)
+
+**Distinct failure signature vs. prior resets:** this reset did *not* wipe uncommitted
+work — `git status --short` was clean. Instead, local `HEAD` itself had silently regressed
+to an **older** commit (`37b27a5`) than the true last commit of the prior session
+(`e334bcd`), i.e. the whole `/home/user/webapp` directory (including `.git`) reverted to
+an earlier filesystem snapshot. Confirmed via `git fetch origin` reporting
+`37b27a5..e334bcd main -> origin/main` and `git merge-base --is-ancestor HEAD origin/main`
+returning true — a clean fast-forward was available, proving `origin` had **not** lost
+anything; only the local sandbox filesystem had regressed.
+
+**Recovery used the user-uploaded tarball again** (`webapp.tar.gz`, ~110MB, attached this
+turn), which contained the full working tree at `e334bcd` — git history, `backend/`
++ `frontend/` `node_modules` already installed, and the C++ engine's `build/` already
+compiled (`libaegis_core.a`, `aegis_core_tests`, `aegis_engine_server`,
+`aegis_engine_test_client`, `CMakeCache.txt`). A plain `git reset --hard origin/main`
+would have recovered the *source*, but not the installed dependencies or compiled engine
+binaries — the tarball swap was strictly faster.
+
+- **Disk-space gotcha:** the first extraction attempt targeted `/tmp`, which is a small
+  (493M) tmpfs that was already 100% full — failed with "No space left on device". This
+  is *not* the same as the real disk being full (`/dev/root`, 28G, ~20G free at the time).
+  Fixed by extracting to `/home/user/tarball_restore` instead (on the real root
+  filesystem), which succeeded.
+- Procedure: extract to `/home/user/tarball_restore` → `pm2 delete all` + free ports
+  3000/4000/50051 → move stale `/home/user/webapp` aside → move the extracted `webapp`
+  into its place → background-delete the stale copy → run `bash scripts/dev-recover.sh`
+  to reinstall the apt-level toolchain (postgresql-17 + pgvector, redis-server, cmake,
+  protobuf-compiler-grpc, libgrpc-dev, etc. — these are OS-level and can never be captured
+  in a project tarball), start Postgres/Redis, recreate the `aegis` role/`aegis_dev`
+  db/`vector` extension, run migrations fresh, rebuild backend + engine, run the engine's
+  unit tests, restart PM2.
+- Result: backend `tsc` build clean, engine CMake build clean (all 4 targets), **14/14
+  C++ engine unit tests passed**, PM2 back up with all 3 apps (`aegis-backend`,
+  `aegis-engine`, `aegis-ingestion-worker`), startup log confirming the worker process is
+  running the real 5-worker bundle (`"consuming: aegis-ingestion, aegis-analysis,
+  aegis-embedding, aegis-ai-remediation, aegis-validation"`).
+
+**A second, distinct problem, again:** the restored `.git` config's `genspark` remote was
+pointed at a stale/inaccessible repo ID inherited from an earlier session
+(`genspark-d7524b8c-...`), consistent with the lesson already logged in the 6th-reset
+incident above (the fix from that incident did not "stick" because a *new* tarball
+restore reintroduces whatever remote URL was baked into `.git/config` at tarball-creation
+time). Fixed identically: re-derived the *current* session's correct repo ID from this
+system prompt's "Genspark Git (auto-backup)" section
+(`genspark-d4bfee7d-6a71-4813-bc45-2f62a1daec0e`), `git remote set-url genspark
+<correct-url>` (auth injected via `x-access-token:$GSK_TOKEN@`, never logged/hardcoded).
+`git fetch` against it reported "no common commits" (the remote held exactly one
+unrelated `Copy from ...` snapshot commit, `d42a587`, from platform-side repo
+provisioning) — resolved with a force-push of local `HEAD` (`git push -f genspark
+HEAD:refs/heads/main`), since the genspark side had no unique real work to preserve
+(single auto-generated provisioning commit, not developer history) and `origin` is the
+actual source of truth for this project. Verified `genspark/main` now matches local
+`HEAD` post-push.
+
+**Live end-to-end verification of the `aegis-validation` BullMQ worker** (the worker
+itself was implemented and only typecheck/build-verified in the prior session as commit
+`e334bcd`; this turn is the first time it was proven to work against a real
+install→build→test→re-analysis pipeline, not just compile cleanly):
+
+- *Success path:* built a real, standalone synthetic target repo at
+  `/home/user/e2e-demo-repo` (`package.json` with real `build`/`test` npm scripts, a
+  vulnerable `src/token.js` using `Math.random()` for token generation, a passing
+  `test/run.js`), matching the real `AEGIS-SEC-007` rule
+  (`"Math.random()"`/`"Non-cryptographic randomness"`) read directly out of
+  `engine/src/security_scanner.cpp`'s rule table. Wrote a real valid unified diff fixing
+  it (`Math.random()` → `crypto.randomBytes()`), and a temporary dev seed script
+  (`backend/scripts/dev/seed-e2e-validation.ts`, following the same pattern as the
+  existing `seed-e2e-scan.ts` — created a real `repositories`→`scans`→`findings`→
+  `patches` row chain and enqueued a real `validationQueue.add('validate', {patchId})`
+  job, deleted after use, never committed). Observed via PM2 logs the complete real
+  execution: sandbox copy of the repo snapshot → `git apply --check` then `git apply`
+  (both succeeded) → real `npm install`/`npm run build`/`npm test` inside the
+  `unshare --user --map-root-user -n` network-isolated sandbox (all exit 0) → a real gRPC
+  re-analysis call into the C++ engine over the patched tree confirming
+  `resolved:true, regression:false` → `patches.status` → `'passed'`, `findings.status` →
+  `'resolved'` → a real handoff job enqueued into the (previously zero-consumer)
+  `aegis-pr-creation` queue.
+- *Failure path:* a second temporary seed script
+  (`backend/scripts/dev/seed-e2e-validation-fail.ts`, deleted after use) reused the
+  existing finding and created a new `patches` row carrying a deliberately malformed diff
+  (mismatched hunk context), then enqueued a second validation job. Confirmed the
+  system's honest-failure behavior: `git apply --check` correctly failed with a real,
+  informative error (`"error: patch failed: src/token.js:1\nerror: src/token.js: patch
+  does not apply\n"`), and the job result was
+  `{"status":"failed","buildPassed":null,"testsPassed":null,"resolved":false,"regression":false}`
+  — build/test are correctly recorded as `null` (skipped), **not** fabricated as a false
+  build/test failure. This proves the "patch never applied, so no build was even
+  attempted" case is honestly distinguished from an actual build/test failure.
+- Also confirmed via `ls /tmp/aegis-sandbox/validations/` (empty, post-run, for both
+  cases) that `validationService.ts`'s `finally` block correctly deletes each sandbox
+  working directory after every run regardless of outcome — no orphaned sandbox dirs.
+
+**Full cleanup performed after verification:** cascading SQL deletes
+(`validation_runs`→`patches`→`findings`→`scan_stages`→`scans`→`repositories`→`users`,
+scoped to the fixed synthetic test-user UUID
+`e2bc6796-5fbd-44b8-8a97-b447feaea3cf`), deletion of both temporary seed scripts and the
+synthetic demo repo/diff files, `redis-cli FLUSHDB` to clear all leftover BullMQ state
+(including the real job that had been sitting in `aegis-pr-creation`). Final verification:
+`SELECT COUNT(*) FROM users` = 0, `SELECT COUNT(*) FROM validation_runs` = 0,
+`git status --short` clean, `/health` and `/api/system/status` both healthy with all 6
+queues at 0/0/0/0 and all 5 integrations (`githubApp`, `githubOAuth`, `githubWebhook`,
+`awsS3`, `openAi`) correctly reporting `false`.
+
+**No new source files were created or modified this turn** — every file touched
+(`seed-e2e-validation*.ts`, the demo repo, the two diffs) was explicitly temporary and
+deleted before this entry was written; the only durable change from this turn is this
+`docs/PROGRESS.md` entry itself plus the fixed `genspark` remote URL in local `.git/config`
+(not a tracked file). This is why the current commit closing out this incident touches
+exactly one file.
+
+**Lesson reinforced (3rd time now — 6th and 8th reset both hit this):** a tarball restore
+brings back whatever `.git/config` remote URLs existed *at tarball-creation time* — after
+*any* tarball-based recovery, always re-derive the current session's `genspark` repo ID
+from this system prompt and `git remote set-url` before trusting push/fetch against it.
+Do not assume a previous session's fix to this "stuck."
+
 ## Next Step (when work resumes)
 1. ~~Trigger a real end-to-end pipeline run through BullMQ~~ **DONE.**
 2. ~~Write the `aegis-embedding` BullMQ Worker~~ **DONE — implemented (`e7588e7`),
@@ -948,17 +1065,16 @@ in this sandbox, correctly, since fabricating that key is against policy.
 3. ~~Write the `aegis-ai-remediation` BullMQ Worker~~ **DONE — implemented (`5016a74`),
    live-verified end-to-end (graceful `IntegrationNotConfiguredError` failure path with a
    full per-step audit trail, zero fabricated patches) — see milestone above.**
-4. Write the isolated validation-sandbox worker (`aegis-validation` queue, currently zero
-   consumer). This will need to: take a `patches` row (status `'pending'`), apply its
-   `diff` to a fresh checkout of the repository at the finding's commit SHA inside an
-   isolated sandbox directory (reuse `SANDBOX_WORKDIR`, same root the ingestion stage
-   already uses), run the project's real build + test commands, and re-run the C++ engine
-   over the patched tree to confirm the original finding is actually resolved and no new
-   ones were introduced. Record results in `validation_runs`, update `patches.status`
-   (`validating`→`passed`|`failed`).
-5. Then the PR-creation worker (`aegis-pr-creation` queue, currently zero consumer):
-   create a branch, commit the validated patch, open a real GitHub PR via Octokit (gated
-   by `isGithubAppConfigured()`/`isGithubOAuthConfigured()` — `IntegrationNotConfiguredError`
+4. ~~Write the isolated validation-sandbox worker (`aegis-validation` queue)~~ **DONE —
+   implemented (`e334bcd`), and now live-verified end-to-end for BOTH the success path
+   (real `npm install`/`build`/`test` inside an `unshare`-isolated sandbox + real gRPC
+   re-analysis confirming resolution with zero regressions) and the failure path (patch
+   doesn't apply → build/test correctly skipped/`null`, never fabricated) — see the 8th
+   reset incident above.**
+5. Write the PR-creation worker (`aegis-pr-creation` queue, currently zero consumer —
+   **this is the current/next task**): create a branch, commit the validated patch, open
+   a real GitHub PR via Octokit (gated by
+   `isGithubAppConfigured()`/`isGithubOAuthConfigured()` — `IntegrationNotConfiguredError`
    if neither is set), persist to `pull_requests`, publish `PR_CREATED`.
 6. Then: AWS S3 upload wiring (SDK installed, no upload code yet — snapshot/artifact
    storage currently stays local-disk-only, logged as such), remaining testing/Docker/
@@ -967,8 +1083,8 @@ in this sandbox, correctly, since fabricating that key is against policy.
    types now being published, including `AI_STARTED`/`AI_TOOL_CALL`/`PATCH_GENERATED`),
    and the "Made by Manish" footer credit — **committing and pushing to git after every
    ~10 files touched, and BEFORE running any build/rebuild/dev-recover step that could
-   risk a sandbox reset wiping uncommitted work** (proven necessary yet again by the 6th
-   reset incident above).
+   risk a sandbox reset wiping uncommitted work** (proven necessary yet again by both the
+   6th and 8th reset incidents above).
 7. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
    manually redo the recovery steps. If a full-project tarball backup is available
    (uploaded by the user or from `ProjectBackup`), prefer restoring from it over manual
