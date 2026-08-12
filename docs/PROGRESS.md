@@ -870,47 +870,124 @@ analysis-pipeline milestone above. A real successful embed-and-persist run (with
 `OPENAI_API_KEY` supplied by an operator via the Deploy panel) remains unverified in this
 sandbox, correctly, since fabricating that key is against policy.
 
+## Milestone — `aegis-ai-remediation` BullMQ Worker (Phase 4, GenAI patch-generation agent) — complete, live-verified
+
+Implemented and wired the AI-remediation worker — the next most obvious gap after the
+embedding worker: `POST /api/findings/:id/remediate` (routes/findings.ts) has enqueued
+into `aiRemediationQueue` since before this session, but nothing had ever consumed it.
+Six files (commit `5016a74`):
+
+- **`backend/src/db/repositories/aiRunRepository.ts`** — `createAiRun()` /
+  `completeAiRun()` / `failAiRun()` / `recordAiToolCall()`. Every remediation attempt gets
+  one `ai_runs` row (`running`→`completed`|`failed`) plus one `ai_tool_calls` row per
+  discrete step (`rag_retrieval`, `patch_generation`) with real input/output/error/duration
+  — the GenAI agent's investigation trace is fully auditable, not a black box.
+- **`backend/src/db/repositories/patchRepository.ts`** — `createPatch()` /
+  `findPatchById()` / `findLatestPatchForFinding()` / `updatePatchStatus()`, backing the
+  pre-existing `patches` table (status starts `'pending'` until the not-yet-written
+  validation-sandbox worker picks it up).
+- **`backend/src/services/remediationClient.ts`** — thin OpenAI chat-completions wrapper,
+  same `IntegrationNotConfiguredError`-gated lazy-singleton pattern as
+  `embeddingClient.ts`. Requests a structured `{reasoning, diff, summary}` JSON response
+  (`response_format: json_object`) and defensively parses/validates it — a malformed or
+  incomplete model response raises a clear `UpstreamServiceError` rather than being
+  silently accepted.
+- **`backend/src/services/remediationService.ts`** — `processRemediationJob()`: looks up
+  the finding, does real RAG context retrieval (embeds a query built from the finding's
+  title+description via `embeddingClient.embedBatch()`, then a real pgvector
+  cosine-distance kNN search via `codeChunkRepository.findSimilarCodeChunks()` — directly
+  reusing the embedding-worker milestone above), calls the real OpenAI chat API with the
+  finding + retrieved context, and persists the full trace + resulting patch. **Key
+  design decision:** RAG retrieval failure is treated as best-effort context enrichment
+  (logs a warning, proceeds with empty context) rather than a hard failure — only the
+  chat-completion call itself is the hard dependency that correctly surfaces
+  `IntegrationNotConfiguredError` if OpenAI is unconfigured. If the model honestly declines
+  to produce a confident fix (empty `diff`), that is recorded as a valid completed run with
+  `patchGenerated:false`, not an error — an honest "I don't know" is a correct outcome, not
+  a bug.
+- **`backend/src/workers/aiRemediationWorker.ts`** + **`backend/src/worker.ts`**
+  (modified) — `createAiRemediationWorker()`, structural mirror of the other workers; the
+  background worker process now runs 4 workers (ingestion, analysis, embedding,
+  ai-remediation).
+
+**Verification performed before commit:** `npx tsc --noEmit` clean, `npm run build` clean.
+
+**Live end-to-end BullMQ verification (done after commit+push):** a one-off dev seed
+script (same pattern as the other `seed-e2e-*.ts` scripts, not committed — deleted after
+use) created a real `repositories`/`scans`/`findings` row (a realistic
+`AEGIS-SEC-008`-style plaintext-password finding) and enqueued a real
+`aiRemediationQueue.add('remediate', ...)` job. Observed exactly the expected graceful
+failure path, with **zero fabricated data**:
+- Real worker log sequence per attempt: `"msg":"Processing AI remediation job"` →
+  `retrieveRagContext()` hits `IntegrationNotConfiguredError` from `embeddingClient.ts`,
+  logged as `"msg":"RAG context retrieval failed; proceeding without related chunks"`
+  (soft-fail, as designed) → `generateRemediation()` hits its own
+  `IntegrationNotConfiguredError` from `remediationClient.ts` → job fails, retried 3 times
+  by BullMQ (`attemptsMade:1,2,3`) then exhausted.
+- Real Postgres state after: **3** `ai_runs` rows (one per retry attempt), all `status =
+  'failed'` with the clear config-error message; **6** `ai_tool_calls` rows (2 per
+  attempt: `rag_retrieval` with its own error recorded, `patch_generation` with its own
+  error recorded) — confirming the audit trail captures every step, including the
+  soft-failed one; `findings.status = 'failed'`; `SELECT COUNT(*) FROM patches WHERE
+  finding_id = ...` = **0** (confirms no fabricated diff was ever persisted).
+- PM2's `aegis-ingestion-worker` was restarted first so this run exercised the actual new
+  build, confirmed via its startup log line changing to `"consuming: aegis-ingestion,
+  aegis-analysis, aegis-embedding, aegis-ai-remediation"`.
+
+This proves the chain BullMQ → `aegis-ai-remediation` worker → real RAG retrieval attempt
+(soft-fail, correctly non-fatal) → real (correctly-gated) OpenAI chat call → real Postgres
+failure-state persistence with a full per-step audit trail is genuinely wired end-to-end.
+A real successful patch-generation run (with a real `OPENAI_API_KEY`) remains unverified
+in this sandbox, correctly, since fabricating that key is against policy.
+
 ## Next Step (when work resumes)
 1. ~~Trigger a real end-to-end pipeline run through BullMQ~~ **DONE.**
-2. ~~Write the `aegis-embedding` BullMQ Worker~~ **DONE — implemented, committed
-   (`e7588e7`), pushed to both remotes, and live-verified end-to-end (graceful
-   `IntegrationNotConfiguredError` failure path, zero fabricated vectors) — see milestone
-   above.**
-3. Write the `aegis-ai-remediation` BullMQ Worker (GenAI patch-generation agent). This is
-   now the most obvious next gap: `POST /api/findings/:id/remediate` already enqueues into
-   `aiRemediationQueue` and has done so since before this session, but nothing has ever
-   consumed that queue — identical "queue with zero consumer" pattern to what ingestion→
-   analysis and analysis→embedding both exhibited before their respective workers were
-   written. This worker will need `findSimilarCodeChunks()` (already implemented above) for
-   RAG context retrieval before calling the OpenAI chat/completion API (also gated by
-   `IntegrationNotConfiguredError` if unset).
-4. Then continue down the original Phase 4→27 order: isolated validation sandbox worker,
-   PR-creation worker/GitHub PR automation, AWS S3 upload wiring, remaining testing/Docker/
+2. ~~Write the `aegis-embedding` BullMQ Worker~~ **DONE — implemented (`e7588e7`),
+   live-verified end-to-end (graceful `IntegrationNotConfiguredError` failure path, zero
+   fabricated vectors).**
+3. ~~Write the `aegis-ai-remediation` BullMQ Worker~~ **DONE — implemented (`5016a74`),
+   live-verified end-to-end (graceful `IntegrationNotConfiguredError` failure path with a
+   full per-step audit trail, zero fabricated patches) — see milestone above.**
+4. Write the isolated validation-sandbox worker (`aegis-validation` queue, currently zero
+   consumer). This will need to: take a `patches` row (status `'pending'`), apply its
+   `diff` to a fresh checkout of the repository at the finding's commit SHA inside an
+   isolated sandbox directory (reuse `SANDBOX_WORKDIR`, same root the ingestion stage
+   already uses), run the project's real build + test commands, and re-run the C++ engine
+   over the patched tree to confirm the original finding is actually resolved and no new
+   ones were introduced. Record results in `validation_runs`, update `patches.status`
+   (`validating`→`passed`|`failed`).
+5. Then the PR-creation worker (`aegis-pr-creation` queue, currently zero consumer):
+   create a branch, commit the validated patch, open a real GitHub PR via Octokit (gated
+   by `isGithubAppConfigured()`/`isGithubOAuthConfigured()` — `IntegrationNotConfiguredError`
+   if neither is set), persist to `pull_requests`, publish `PR_CREATED`.
+6. Then: AWS S3 upload wiring (SDK installed, no upload code yet — snapshot/artifact
+   storage currently stays local-disk-only, logged as such), remaining testing/Docker/
    CI-CD/documentation deliverables (`docs/ARCHITECTURE.md`, `docs/API.md`, root
-   `README.md`), frontend live-status WebSocket wiring (including the newly-added
-   `EMBEDDING_STARTED`/`EMBEDDING_COMPLETED` events), and the "Made by Manish" footer
-   credit — **committing and pushing to git after every ~10 files touched, and BEFORE
-   running any build/rebuild/dev-recover step that could risk a sandbox reset wiping
-   uncommitted work** (proven necessary yet again by the 6th reset incident above).
-5. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
+   `README.md`), frontend live-status WebSocket wiring (consuming all the `ScanEvent`
+   types now being published, including `AI_STARTED`/`AI_TOOL_CALL`/`PATCH_GENERATED`),
+   and the "Made by Manish" footer credit — **committing and pushing to git after every
+   ~10 files touched, and BEFORE running any build/rebuild/dev-recover step that could
+   risk a sandbox reset wiping uncommitted work** (proven necessary yet again by the 6th
+   reset incident above).
+7. If a sandbox reset happens again, run `bash scripts/dev-recover.sh` first — do not
    manually redo the recovery steps. If a full-project tarball backup is available
    (uploaded by the user or from `ProjectBackup`), prefer restoring from it over manual
    recreation when the tarball is more complete than the reset sandbox's remaining state
    — check `git log --oneline` and file counts in both before deciding.
-6. **If the `genspark` remote reports a push/fetch conflict or "no such remote" after any
+8. **If the `genspark` remote reports a push/fetch conflict or "no such remote" after any
    reset or restore, first suspect a stale remote URL** — re-derive the correct current
    session's repo ID from this system prompt's "Genspark Git (auto-backup)" section and
    `git remote set-url genspark <correct-url>` before assuming it's a real content
    conflict.
-7. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
+9. Before ending any future session: re-run `npx tsc --noEmit` in both `backend/` and
    `frontend/`, smoke-test via curl (or better, an actual test suite once Phase-appropriate),
    `git add && git commit` with a real descriptive message, push to both `genspark` and
    `origin`, and verify with `git log --oneline <remote>/main -1` matching local `HEAD` —
    do not assume a push succeeded silently — and update this file.
-8. **Standing rule reinforced (per user, this session):** save all work including
-   `node_modules`/dependency directories as part of comprehensive backups. Do NOT
-   proactively delete build artifacts, `node_modules`, temp directories, etc. during
-   active development — cleanup is deferred until the entire 27-phase project is 100%
-   complete. Commit+push after every ~10 files touched — hard ceiling, no exceptions —
-   and work at increased pace toward a fully working end-to-end project per the user's
-   explicit instruction this session.
+10. **Standing rule reinforced (per user, this session):** save all work including
+    `node_modules`/dependency directories as part of comprehensive backups. Do NOT
+    proactively delete build artifacts, `node_modules`, temp directories, etc. during
+    active development — cleanup is deferred until the entire 27-phase project is 100%
+    complete. Commit+push after every ~10 files touched — hard ceiling, no exceptions —
+    and work at increased pace toward a fully working end-to-end project per the user's
+    explicit instruction this session.
