@@ -48,6 +48,14 @@ export async function embedBatch(texts: string[]): Promise<number[][]> {
     const response = await openai.embeddings.create({
       model: config.OPENAI_EMBEDDING_MODEL,
       input: inputs,
+      // Pinned to 1536 to match the `code_chunks.embedding vector(1536)`
+      // column (see migrations/0001_initial_schema.up.sql). Google's
+      // Gemini embedding models default to a much larger native dimension
+      // (3072 for gemini-embedding-2) but support truncating the output via
+      // this OpenAI-compatible `dimensions` parameter; OpenAI's own
+      // text-embedding-3-small/large models support the same parameter, so
+      // this line works unmodified against either provider.
+      dimensions: 1536,
     });
     // OpenAI guarantees response.data is returned in the same order as the
     // input array, indexed by response.data[i].index.

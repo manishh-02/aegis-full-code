@@ -86,7 +86,7 @@ export function SystemPage() {
           <IntegrationRow label="GitHub OAuth" ok={status.integrations.githubOAuth} />
           <IntegrationRow label="GitHub Webhook" ok={status.integrations.githubWebhook} />
           <IntegrationRow label="AWS S3" ok={status.integrations.awsS3} />
-          <IntegrationRow label="OpenAI" ok={status.integrations.openAi} />
+          <IntegrationRow label="GenAI (Gemini)" ok={status.integrations.openAi} />
         </div>
       </div>
 

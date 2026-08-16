@@ -40,5 +40,17 @@ module.exports = {
       instances: 1,
       exec_mode: 'fork',
     },
+    {
+      // Frontend — production build served by Vite's preview server. Run
+      // `npm run build` in frontend/ before (re)starting this app.
+      name: 'aegis-frontend',
+      cwd: '/home/user/webapp/frontend',
+      script: 'npx',
+      args: 'vite preview --host 0.0.0.0 --port 5173',
+      env: { NODE_ENV: 'production' },
+      watch: false,
+      instances: 1,
+      exec_mode: 'fork',
+    },
   ],
 };
