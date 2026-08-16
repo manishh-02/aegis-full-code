@@ -529,8 +529,8 @@ Everything below is **not implemented**:
   from memory) that a slightly-earlier commit would have avoided.
 - **Git divergence from the platform's own auto-backup mechanism (resolved)**: separately
   from this project's own commits, the Genspark platform periodically auto-backs-up the
-  on-disk working tree to `origin/main` under its own commit (author `Asitonly
-  <asitonly6@gmail.com>`, message `"genspark auto-backup"`). During the fourth-reset
+  on-disk working tree to `origin/main` under its own commit (author `Manish
+  <mishra.manish3632@gmail.com>`, message `"genspark auto-backup"`). During the fourth-reset
   recovery this created a real divergence: the auto-backup had captured
   `ingestionService.ts`/`worker.ts`/`workers/ingestionWorker.ts` from disk (as commit
   `32c828d`, parent `8f03ec4`) *before* the reset wiped the uncommitted copies, while the
