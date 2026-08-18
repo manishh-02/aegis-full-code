@@ -1,6 +1,7 @@
 {
   "name": "backend",
   "version": "0.1.0",
+  "author": "Manish",
   "private": true,
   "description": "Aegis backend API — Express + TypeScript",
   "type": "module",

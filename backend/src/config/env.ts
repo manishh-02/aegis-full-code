@@ -70,9 +70,9 @@ const coreSchema = z.object({
 
   BACKEND_PORT: z.coerce.number().int().positive().default(4000),
   BACKEND_HOST: z.string().default('0.0.0.0'),
-  CORS_ORIGIN: z.string().default('http://localhost:5173'),
+  CORS_ORIGIN: z.string().default('http://localhost:8080'),
   PUBLIC_BASE_URL: z.string().default('http://localhost:4000'),
-  FRONTEND_BASE_URL: z.string().default('http://localhost:5173'),
+  FRONTEND_BASE_URL: z.string().default('http://localhost:8080'),
 
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required — set it in .env (see .env.example)'),
   DATABASE_SSL: z

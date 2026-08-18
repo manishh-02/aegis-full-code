@@ -90,7 +90,7 @@ diagram and component breakdown.
 
 | Service | URL |
 |---|---|
-| Frontend (Vite dev) | http://localhost:5173 |
+| Frontend (Vite dev / PM2 preview) | http://localhost:8080 |
 | Frontend (docker-compose / nginx) | http://localhost:8080 |
 | Backend API | http://localhost:4000 |
 | Health check | http://localhost:4000/health |

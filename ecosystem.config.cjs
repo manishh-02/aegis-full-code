@@ -46,7 +46,7 @@ module.exports = {
       name: 'aegis-frontend',
       cwd: '/home/user/webapp/frontend',
       script: 'npx',
-      args: 'vite preview --host 0.0.0.0 --port 5173',
+      args: 'vite preview --host 0.0.0.0 --port 8080',
       env: { NODE_ENV: 'production' },
       watch: false,
       instances: 1,
