@@ -13,6 +13,22 @@ export interface User {
   createdAt: string;
 }
 
+/**
+ * Per-repository configuration for the automatic remediation pipeline
+ * (EMBEDDING -> AI_REMEDIATION -> VALIDATION -> PR_CREATION hand-off run
+ * without any manual click). These settings cap and filter what the
+ * automatic pipeline is allowed to touch. Manual per-finding remediation
+ * always remains available regardless of these settings.
+ */
+export interface AutoRemediationSettings {
+  autoRemediate: boolean;
+  autoRemediateMinSeverity: FindingSeverity;
+  autoRemediateMinConfidence: number;
+  maxAutoRemediationsPerScan: number;
+  autoPrEnabled: boolean;
+  maxAutoPrsPerScan: number;
+}
+
 export interface Repository {
   id: UUID;
   ownerId: UUID;
@@ -29,6 +45,7 @@ export interface Repository {
   webhookActive: boolean;
   language: string | null;
   stats: RepositoryStats | null;
+  autoRemediation: AutoRemediationSettings;
   createdAt: string;
   updatedAt: string;
 }
@@ -72,7 +89,7 @@ export interface ScanStage {
 export interface Scan {
   id: UUID;
   repositoryId: UUID;
-  triggeredBy: 'webhook' | 'manual' | 'schedule';
+  triggeredBy: 'webhook' | 'manual' | 'schedule' | 'import';
   branch: string;
   commitSha: string;
   status: ScanStatus;
@@ -86,6 +103,14 @@ export interface Scan {
   mediumCount: number;
   lowCount: number;
   errorMessage: string | null;
+  /** How many findings from this scan the automatic pipeline committed to
+   *  remediating (0 if auto-remediation is off or no finding qualified). */
+  autoRemediationTotal: number;
+  /** How many of those per-finding remediation/validation chains have
+   *  reached a terminal outcome (resolved, failed, or no-patch). */
+  autoRemediationCompleted: number;
+  /** How many pull requests the automatic pipeline has opened for this scan. */
+  autoPrCount: number;
 }
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { motion } from 'framer-motion';
 import { Loader2 } from 'lucide-react';
 import { useFindings, useRepositories } from '../lib/queries';
 import { SeverityBadge, FindingStatusBadge } from '../components/system/Badge';
@@ -49,23 +50,29 @@ export function FindingsPage() {
       )}
 
       <div className="aegis-card divide-y divide-base-700">
-        {filtered?.map((finding) => (
-          <Link
+        {filtered?.map((finding, idx) => (
+          <motion.div
             key={finding.id}
-            to={`/findings/${finding.id}`}
-            className="flex items-center justify-between px-4 py-3 hover:bg-base-800 transition-colors gap-4"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: Math.min(idx * 0.02, 0.4) }}
           >
-            <div className="flex items-center gap-3 min-w-0">
-              <SeverityBadge severity={finding.severity} />
-              <span className="text-sm text-slate-300 truncate">{finding.title}</span>
-              <span className="text-[11px] text-slate-500 uppercase shrink-0">{finding.category}</span>
-            </div>
-            <div className="flex items-center gap-4 text-[11px] text-slate-500 shrink-0">
-              <span className="hidden md:inline truncate max-w-[160px]">{repoName(finding.repositoryId)}</span>
-              <span className="font-mono-num">{finding.filePath.split('/').pop()}:{finding.startLine}</span>
-              <FindingStatusBadge status={finding.status} />
-            </div>
-          </Link>
+            <Link
+              to={`/findings/${finding.id}`}
+              className="flex items-center justify-between px-4 py-3 hover:bg-base-800 transition-colors gap-4"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <SeverityBadge severity={finding.severity} />
+                <span className="text-sm text-slate-300 truncate">{finding.title}</span>
+                <span className="text-[11px] text-slate-500 uppercase shrink-0">{finding.category}</span>
+              </div>
+              <div className="flex items-center gap-4 text-[11px] text-slate-500 shrink-0">
+                <span className="hidden md:inline truncate max-w-[160px]">{repoName(finding.repositoryId)}</span>
+                <span className="font-mono-num">{finding.filePath.split('/').pop()}:{finding.startLine}</span>
+                <FindingStatusBadge status={finding.status} />
+              </div>
+            </Link>
+          </motion.div>
         ))}
         {!isLoading && (!filtered || filtered.length === 0) && (
           <p className="text-xs text-slate-500 py-10 text-center">No findings match this filter.</p>

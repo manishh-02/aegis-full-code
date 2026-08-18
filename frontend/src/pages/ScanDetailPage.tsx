@@ -1,5 +1,6 @@
 import { useParams, Link } from 'react-router-dom';
-import { Loader2 } from 'lucide-react';
+import { motion } from 'framer-motion';
+import { Loader2, Sparkles, GitPullRequest } from 'lucide-react';
 import { useScan, useFindings, useRepository } from '../lib/queries';
 import { useScanEvents } from '../hooks/useScanEvents';
 import { ScanStatusBadge, SeverityBadge } from '../components/system/Badge';
@@ -25,11 +26,16 @@ export function ScanDetailPage() {
 
   return (
     <div id="scan-detail-page" className="space-y-6 max-w-6xl">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-lg font-bold text-white font-mono-num">{scan.commitSha.slice(0, 10)}</h1>
             <ScanStatusBadge status={scan.status} />
+            {scan.triggeredBy === 'import' && (
+              <span className="aegis-badge border border-violet-glow/40 bg-violet-glow/10 text-violet-glow">
+                auto-scan on import
+              </span>
+            )}
           </div>
           <p className="text-sm text-slate-500 mt-0.5">
             {repo && <Link to={`/repositories/${repo.id}`} className="hover:text-slate-300">{repo.fullName}</Link>}{' '}
@@ -42,6 +48,41 @@ export function ScanDetailPage() {
           </p>
         )}
       </div>
+
+      {scan.autoRemediationTotal > 0 && (
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          id="auto-remediation-progress"
+          className="aegis-card p-4 border-violet-glow/20"
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+              <Sparkles size={14} className="text-violet-glow" />
+              Automatic remediation
+            </h2>
+            <span className="text-xs text-slate-400 font-mono-num">
+              {scan.autoRemediationCompleted} / {scan.autoRemediationTotal} chains resolved
+            </span>
+          </div>
+          <div className="w-full h-1.5 bg-base-800 rounded-full mt-3 overflow-hidden">
+            <motion.div
+              className="h-full bg-gradient-to-r from-violet-glow to-accent-glow rounded-full"
+              initial={{ width: 0 }}
+              animate={{
+                width: `${scan.autoRemediationTotal ? (scan.autoRemediationCompleted / scan.autoRemediationTotal) * 100 : 0}%`,
+              }}
+              transition={{ duration: 0.6 }}
+            />
+          </div>
+          {scan.autoPrCount > 0 && (
+            <p className="text-xs text-slate-500 mt-2 flex items-center gap-1.5">
+              <GitPullRequest size={12} className="text-success" />
+              {scan.autoPrCount} pull request{scan.autoPrCount > 1 ? 's' : ''} opened automatically
+            </p>
+          )}
+        </motion.div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-1">
@@ -61,13 +102,18 @@ export function ScanDetailPage() {
                 .slice()
                 .reverse()
                 .map((event, idx) => (
-                  <div key={idx} className="flex items-center gap-2 px-2 py-1 rounded hover:bg-base-800">
+                  <motion.div
+                    key={idx}
+                    initial={{ opacity: 0, x: -6 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    className="flex items-center gap-2 px-2 py-1 rounded hover:bg-base-800"
+                  >
                     <span className="text-slate-600">{format(new Date(event.timestamp), 'HH:mm:ss')}</span>
                     <span className="text-accent-glow">{event.type}</span>
                     {event.payload?.message != null && (
                       <span className="text-slate-500 truncate">{String(event.payload.message)}</span>
                     )}
-                  </div>
+                  </motion.div>
                 ))}
             </div>
           </div>
@@ -87,7 +133,7 @@ export function ScanDetailPage() {
                 <Link
                   key={finding.id}
                   to={`/findings/${finding.id}`}
-                  className="flex items-center justify-between px-3 py-2 rounded-md hover:bg-base-800 gap-3"
+                  className="flex items-center justify-between px-3 py-2 rounded-md hover:bg-base-800 gap-3 transition-colors"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <SeverityBadge severity={finding.severity} />

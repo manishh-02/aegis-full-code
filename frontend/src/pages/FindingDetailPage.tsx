@@ -1,6 +1,9 @@
 import { useParams } from 'react-router-dom';
+import { motion, AnimatePresence } from 'framer-motion';
 import { Loader2, Sparkles, GitPullRequest, ShieldCheck, ShieldX } from 'lucide-react';
+import { toast } from 'sonner';
 import { useFinding, useRequestRemediation } from '../lib/queries';
+import { extractErrorMessage } from '../lib/api';
 import { SeverityBadge, FindingStatusBadge } from '../components/system/Badge';
 
 export function FindingDetailPage() {
@@ -18,8 +21,21 @@ export function FindingDetailPage() {
 
   const canRemediate = finding.status === 'open' || finding.status === 'failed';
 
+  const onRemediate = () => {
+    remediate.mutate(finding.id, {
+      onSuccess: () => toast.success('AI remediation started', { description: 'A patch will be generated and validated automatically.' }),
+      onError: (err) => toast.error('Failed to start remediation', { description: extractErrorMessage(err) }),
+    });
+  };
+
   return (
-    <div id="finding-detail-page" className="space-y-6 max-w-5xl">
+    <motion.div
+      id="finding-detail-page"
+      className="space-y-6 max-w-5xl"
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] as const }}
+    >
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
@@ -36,7 +52,7 @@ export function FindingDetailPage() {
         {canRemediate && (
           <button
             id="remediate-button"
-            onClick={() => remediate.mutate(finding.id)}
+            onClick={onRemediate}
             disabled={remediate.isPending}
             className="aegis-btn-primary shrink-0"
           >
@@ -74,27 +90,34 @@ export function FindingDetailPage() {
         </div>
       )}
 
-      {finding.patch && (
-        <div id="patch-panel" className="aegis-card p-4">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-              <GitPullRequest size={15} className="text-accent-glow" />
-              Generated patch
-            </h2>
-            <PatchStatusPill status={finding.patch.status} />
-          </div>
-          <p className="text-sm text-slate-400 mb-2">{finding.patch.summary}</p>
-          <pre className="bg-base-950 border border-base-700 rounded-md p-3 overflow-x-auto text-xs font-mono-num leading-relaxed">
-            <DiffView diff={finding.patch.diff} />
-          </pre>
-          {finding.patch.branchName && (
-            <p className="text-xs text-slate-500 mt-2 font-mono-num">branch: {finding.patch.branchName}</p>
-          )}
-        </div>
-      )}
+      <AnimatePresence>
+        {finding.patch && (
+          <motion.div
+            initial={{ opacity: 0, y: 10, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            id="patch-panel"
+            className="aegis-card p-4"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+                <GitPullRequest size={15} className="text-accent-glow" />
+                Generated patch
+              </h2>
+              <PatchStatusPill status={finding.patch.status} />
+            </div>
+            <p className="text-sm text-slate-400 mb-2">{finding.patch.summary}</p>
+            <pre className="bg-base-950 border border-base-700 rounded-md p-3 overflow-x-auto text-xs font-mono-num leading-relaxed">
+              <DiffView diff={finding.patch.diff} />
+            </pre>
+            {finding.patch.branchName && (
+              <p className="text-xs text-slate-500 mt-2 font-mono-num">branch: {finding.patch.branchName}</p>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {finding.status === 'resolved' && (
-        <div className="aegis-card p-4 border-success/30">
+        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="aegis-card p-4 border-success/30">
           <div className="flex items-center gap-2 text-success text-sm font-medium">
             <ShieldCheck size={16} />
             Validated and remediated
@@ -102,11 +125,11 @@ export function FindingDetailPage() {
           <p className="text-xs text-slate-500 mt-1">
             The generated patch passed build, tests, and re-analysis, and was submitted as a pull request.
           </p>
-        </div>
+        </motion.div>
       )}
 
       {finding.status === 'failed' && (
-        <div className="aegis-card p-4 border-danger/30">
+        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="aegis-card p-4 border-danger/30">
           <div className="flex items-center gap-2 text-danger text-sm font-medium">
             <ShieldX size={16} />
             Remediation failed validation
@@ -114,9 +137,9 @@ export function FindingDetailPage() {
           <p className="text-xs text-slate-500 mt-1">
             The generated patch did not pass validation. No pull request was created. You may retry remediation.
           </p>
-        </div>
+        </motion.div>
       )}
-    </div>
+    </motion.div>
   );
 }
 

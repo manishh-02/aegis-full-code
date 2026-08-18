@@ -6,6 +6,7 @@ import type {
   Finding,
   SystemStatus,
   PullRequest,
+  AutoRemediationSettings,
 } from '../types/domain';
 
 export function useRepositories() {
@@ -32,12 +33,47 @@ export function useGithubRepos() {
   });
 }
 
+/** Response shape of POST /repositories/import — the backend auto-starts a
+ *  scan immediately on import (best-effort), so `autoScan` is included
+ *  whenever that succeeded, or null if it could not be started. */
+export type ImportRepositoryResponse = Repository & { autoScan: Scan | null };
+
 export function useImportRepository() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (payload: { githubRepoId: number; fullName: string }) =>
-      (await api.post<Repository>('/repositories/import', payload)).data,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['repositories'] }),
+      (await api.post<ImportRepositoryResponse>('/repositories/import', payload)).data,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['repositories'] });
+      qc.invalidateQueries({ queryKey: ['scans'] });
+    },
+  });
+}
+
+export function useAutoRemediationSettings(repositoryId: string | undefined) {
+  return useQuery({
+    queryKey: ['auto-remediation-settings', repositoryId],
+    queryFn: async () =>
+      (await api.get<AutoRemediationSettings>(`/repositories/${repositoryId}/auto-remediation-settings`)).data,
+    enabled: !!repositoryId,
+  });
+}
+
+export function useUpdateAutoRemediationSettings(repositoryId: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (update: Partial<AutoRemediationSettings>) =>
+      (
+        await api.patch<AutoRemediationSettings>(
+          `/repositories/${repositoryId}/auto-remediation-settings`,
+          update
+        )
+      ).data,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['auto-remediation-settings', repositoryId] });
+      qc.invalidateQueries({ queryKey: ['repository', repositoryId] });
+      qc.invalidateQueries({ queryKey: ['repositories'] });
+    },
   });
 }
 

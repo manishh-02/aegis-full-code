@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -39,16 +39,27 @@ body {
   font-family: 'JetBrains Mono', ui-monospace, monospace;
 }
 
+.font-display {
+  font-family: 'Space Grotesk', 'Inter', ui-sans-serif, system-ui, sans-serif;
+}
+
 @layer components {
   .aegis-card {
-    @apply bg-base-850 border border-base-700 rounded-lg;
+    @apply bg-base-850 border border-base-700 rounded-lg shadow-card transition-all duration-300;
+  }
+  .aegis-card-hover {
+    @apply hover:border-accent/40 hover:-translate-y-0.5 hover:shadow-glow;
+  }
+  .aegis-glass {
+    @apply bg-base-900/60 backdrop-blur-xl border border-white/[0.06];
   }
   .aegis-btn {
     @apply inline-flex items-center justify-center gap-2 rounded-md px-3.5 py-2 text-sm font-medium
-      transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed;
+      transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.97];
   }
   .aegis-btn-primary {
-    @apply aegis-btn bg-accent hover:bg-accent-dim text-white;
+    @apply aegis-btn bg-accent hover:bg-accent-dim text-white shadow-[0_0_0_1px_rgba(59,130,246,0.4),0_8px_20px_-8px_rgba(59,130,246,0.65)]
+      hover:shadow-[0_0_0_1px_rgba(59,130,246,0.6),0_10px_28px_-6px_rgba(59,130,246,0.85)];
   }
   .aegis-btn-secondary {
     @apply aegis-btn bg-base-700 hover:bg-base-600 text-slate-200 border border-base-600;
@@ -58,9 +69,62 @@ body {
   }
   .aegis-input {
     @apply bg-base-900 border border-base-600 rounded-md px-3 py-2 text-sm text-slate-200
-      placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-accent focus:border-accent;
+      placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-accent/40 focus:border-accent
+      transition-all duration-150;
   }
   .aegis-badge {
     @apply inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide;
   }
+
+  /* Gradient text utility for hero headings / brand */
+  .text-gradient-accent {
+    @apply bg-clip-text text-transparent bg-gradient-to-r from-accent-glow via-sky-300 to-violet-glow;
+  }
+
+  /* Animated shimmering sheen text — used sparingly for the developer credit */
+  .text-sheen {
+    background-image: linear-gradient(110deg, #93c5fd 20%, #f0f9ff 40%, #a78bfa 55%, #93c5fd 70%, #f0f9ff 85%, #a78bfa 100%);
+    background-size: 250% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: shimmer 4s linear infinite;
+  }
+
+  /* Animated conic-gradient border wrapper (wrap any element in this) */
+  .glow-border-wrap {
+    position: relative;
+    isolation: isolate;
+  }
+  .glow-border-wrap::before {
+    content: '';
+    position: absolute;
+    inset: -1px;
+    border-radius: inherit;
+    padding: 1px;
+    background: conic-gradient(from 0deg, #3b82f6, #a78bfa, #60a5fa, #3b82f6);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    animation: spin 6s linear infinite;
+    z-index: -1;
+    opacity: 0.7;
+  }
+
+  .grid-fade {
+    background-image: linear-gradient(rgba(59,130,246,0.35) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(59,130,246,0.35) 1px, transparent 1px);
+    background-size: 34px 34px;
+    -webkit-mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, black 30%, transparent 75%);
+    mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, black 30%, transparent 75%);
+  }
+
+  .noise-overlay {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.4'/%3E%3C/svg%3E");
+  }
+}
+
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }

@@ -1,7 +1,9 @@
+import { DevCredit } from '../system/DevCredit';
+
 export function Footer() {
   return (
-    <footer id="app-footer" className="py-3 text-center">
-      <p className="text-[10px] text-slate-600 select-none">Made by Manish</p>
+    <footer id="app-footer" className="py-3 flex items-center justify-center border-t border-base-800/60">
+      <DevCredit />
     </footer>
   );
 }
