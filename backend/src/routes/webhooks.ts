@@ -150,7 +150,7 @@ webhooksRouter.post('/github', async (req, res, next) => {
         // double-`ingestionQueue.add` call for the same scan row within a
         // single handler execution, matching the pattern used everywhere
         // else jobs are enqueued in this codebase.
-        { jobId: `ingest:${scan.id}` }
+        { jobId: `ingest-${scan.id}` }
       );
       await publishScanEvent('SCAN_STARTED', scan.id, repo.id, {
         triggeredBy: 'webhook',

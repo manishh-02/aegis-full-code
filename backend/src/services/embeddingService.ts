@@ -240,7 +240,7 @@ async function maybeStartAutoRemediation(scanId: string, repositoryId: string): 
       await aiRemediationQueue.add(
         'remediate',
         { findingId: finding.id, auto: true },
-        { jobId: `auto-remediate:${finding.id}` }
+        { jobId: `auto-remediate-${finding.id}` }
       );
     }
   } catch (err) {

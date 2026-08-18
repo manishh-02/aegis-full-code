@@ -211,7 +211,7 @@ export async function processRemediationJob(
     // a stable jobId keyed on the patch so a retried/duplicate remediation
     // job can never enqueue two concurrent validation runs for the same
     // patch.
-    await validationQueue.add('validate', { patchId: patch.id, auto }, { jobId: `validate:${patch.id}` });
+    await validationQueue.add('validate', { patchId: patch.id, auto }, { jobId: `validate-${patch.id}` });
     await updateFindingStatus(findingId, 'validating');
     await publishScanEvent('VALIDATION_STARTED', finding.scanId, finding.repositoryId, {
       findingId,

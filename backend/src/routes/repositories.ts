@@ -68,7 +68,7 @@ async function createAndEnqueueScan(
     // this protects against accidental double-submission (e.g. a retried
     // HTTP request) rather than against re-scanning the same commit, which
     // is legitimately allowed on demand.
-    { jobId: `ingest:${scan.id}` }
+    { jobId: `ingest-${scan.id}` }
   );
 
   await publishScanEvent('SCAN_STARTED', scan.id, repo.id, { triggeredBy });

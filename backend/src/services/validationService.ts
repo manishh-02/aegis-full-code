@@ -318,7 +318,7 @@ export async function processValidationJob(
         // always hand off to PR creation on a pass, unrestricted by any
         // per-scan cap — a human explicitly asked for this patch to be
         // validated, so a resulting PR is expected.
-        await prCreationQueue.add('create-pr', { patchId, auto: false }, { jobId: `create-pr:${patchId}` });
+        await prCreationQueue.add('create-pr', { patchId, auto: false }, { jobId: `create-pr-${patchId}` });
         await log('Validation passed — enqueued aegis-pr-creation job.');
         prEnqueued = true;
       } else {
@@ -335,7 +335,7 @@ export async function processValidationJob(
                 `(${repository.autoRemediation.maxAutoPrsPerScan}) — patch left validated for manual review.`
             );
           } else {
-            await prCreationQueue.add('create-pr', { patchId, auto: true }, { jobId: `create-pr:${patchId}` });
+            await prCreationQueue.add('create-pr', { patchId, auto: true }, { jobId: `create-pr-${patchId}` });
             await log('Validation passed — enqueued aegis-pr-creation job (automatic).');
             prEnqueued = true;
           }
