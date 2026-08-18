@@ -1,5 +1,5 @@
 import { query } from '../pool.js';
-import type { Repository, RepositoryStats } from '../../types/domain.js';
+import type { AutoRemediationSettings, FindingSeverity, Repository, RepositoryStats } from '../../types/domain.js';
 
 interface RepoRow {
   id: string;
@@ -16,6 +16,12 @@ interface RepoRow {
   webhook_id: string | null;
   webhook_active: boolean;
   language: string | null;
+  auto_remediate: boolean;
+  auto_remediate_min_severity: FindingSeverity;
+  auto_remediate_min_confidence: number;
+  max_auto_remediations_per_scan: number;
+  auto_pr_enabled: boolean;
+  max_auto_prs_per_scan: number;
   created_at: Date;
   updated_at: Date;
 }
@@ -31,6 +37,17 @@ interface StatsRow {
   total_findings: string;
   critical_findings: string;
   open_pull_requests: string;
+}
+
+function mapAutoRemediation(row: RepoRow): AutoRemediationSettings {
+  return {
+    autoRemediate: row.auto_remediate,
+    autoRemediateMinSeverity: row.auto_remediate_min_severity,
+    autoRemediateMinConfidence: row.auto_remediate_min_confidence,
+    maxAutoRemediationsPerScan: row.max_auto_remediations_per_scan,
+    autoPrEnabled: row.auto_pr_enabled,
+    maxAutoPrsPerScan: row.max_auto_prs_per_scan,
+  };
 }
 
 function mapRepo(row: RepoRow, stats?: StatsRow): Repository {
@@ -50,6 +67,7 @@ function mapRepo(row: RepoRow, stats?: StatsRow): Repository {
     webhookActive: row.webhook_active,
     language: row.language,
     stats: stats ? mapStats(stats) : null,
+    autoRemediation: mapAutoRemediation(row),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -184,6 +202,40 @@ export async function setWebhookInfo(
     `UPDATE repositories SET webhook_id = $2, webhook_active = $3, updated_at = now() WHERE id = $1`,
     [repositoryId, webhookId, active]
   );
+}
+
+/**
+ * Partial update of a repository's automatic-remediation configuration.
+ * Backs `PATCH /api/repositories/:id/auto-remediation-settings` — every
+ * field is optional so the frontend Settings page can send only the fields
+ * the user actually changed. `COALESCE` on the SQL side means `undefined`
+ * (mapped to `null` here) leaves the existing DB value untouched.
+ */
+export async function updateAutoRemediationSettings(
+  repositoryId: string,
+  update: Partial<AutoRemediationSettings>
+): Promise<Repository | null> {
+  await query(
+    `UPDATE repositories SET
+       auto_remediate = COALESCE($2, auto_remediate),
+       auto_remediate_min_severity = COALESCE($3, auto_remediate_min_severity),
+       auto_remediate_min_confidence = COALESCE($4, auto_remediate_min_confidence),
+       max_auto_remediations_per_scan = COALESCE($5, max_auto_remediations_per_scan),
+       auto_pr_enabled = COALESCE($6, auto_pr_enabled),
+       max_auto_prs_per_scan = COALESCE($7, max_auto_prs_per_scan),
+       updated_at = now()
+     WHERE id = $1`,
+    [
+      repositoryId,
+      update.autoRemediate ?? null,
+      update.autoRemediateMinSeverity ?? null,
+      update.autoRemediateMinConfidence ?? null,
+      update.maxAutoRemediationsPerScan ?? null,
+      update.autoPrEnabled ?? null,
+      update.maxAutoPrsPerScan ?? null,
+    ]
+  );
+  return findRepositoryById(repositoryId);
 }
 
 export async function updateRepositoryStats(

@@ -135,12 +135,23 @@ webhooksRouter.post('/github', async (req, res, next) => {
         branch,
         commitSha: payload.after,
       });
-      await ingestionQueue.add('ingest', {
-        scanId: scan.id,
-        repositoryId: repo.id,
-        branch,
-        commitSha: payload.after,
-      });
+      await ingestionQueue.add(
+        'ingest',
+        {
+          scanId: scan.id,
+          repositoryId: repo.id,
+          branch,
+          commitSha: payload.after,
+        },
+        // Idempotency: GitHub retries webhook deliveries on timeout/5xx —
+        // if this handler is re-invoked for the same delivery after the
+        // scan row was already created, `scan.id` would differ (new row),
+        // so this key is really about protecting against any accidental
+        // double-`ingestionQueue.add` call for the same scan row within a
+        // single handler execution, matching the pattern used everywhere
+        // else jobs are enqueued in this codebase.
+        { jobId: `ingest:${scan.id}` }
+      );
       await publishScanEvent('SCAN_STARTED', scan.id, repo.id, {
         triggeredBy: 'webhook',
         commitMessage: payload.head_commit?.message ?? null,

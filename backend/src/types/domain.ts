@@ -34,6 +34,26 @@ export interface RepositoryStats {
   openPullRequests: number;
 }
 
+/**
+ * Per-repository configuration for the automatic remediation pipeline
+ * (EMBEDDING -> AI_REMEDIATION -> VALIDATION -> PR_CREATION hand-off run
+ * without any manual click). See migration 0002 for the full design
+ * rationale — these settings exist specifically to prevent "auto-remediate
+ * everything, open dozens of PRs" behavior; they cap and filter what the
+ * automatic pipeline is allowed to touch. Manual per-finding remediation
+ * (POST /api/findings/:id/remediate) and per-patch validation
+ * (POST /api/patches/:id/validate) always remain available regardless of
+ * these settings.
+ */
+export interface AutoRemediationSettings {
+  autoRemediate: boolean;
+  autoRemediateMinSeverity: FindingSeverity;
+  autoRemediateMinConfidence: number;
+  maxAutoRemediationsPerScan: number;
+  autoPrEnabled: boolean;
+  maxAutoPrsPerScan: number;
+}
+
 export interface Repository {
   id: UUID;
   ownerId: UUID;
@@ -50,6 +70,7 @@ export interface Repository {
   webhookActive: boolean;
   language: string | null;
   stats: RepositoryStats | null;
+  autoRemediation: AutoRemediationSettings;
   createdAt: string;
   updatedAt: string;
 }
@@ -81,7 +102,7 @@ export interface ScanStage {
 export interface Scan {
   id: UUID;
   repositoryId: UUID;
-  triggeredBy: 'webhook' | 'manual' | 'schedule';
+  triggeredBy: 'webhook' | 'manual' | 'schedule' | 'import';
   branch: string;
   commitSha: string;
   status: ScanStatus;
@@ -98,6 +119,16 @@ export interface Scan {
   /** S3 object key of the archived repository snapshot, or null if AWS S3
    *  is not configured / upload has not happened (local-disk-only). */
   s3SnapshotKey: string | null;
+  /** How many findings from this scan the automatic pipeline committed to
+   *  remediating (0 if auto-remediation is off or no finding qualified). */
+  autoRemediationTotal: number;
+  /** How many of those per-finding remediation/validation chains have
+   *  reached a terminal outcome (resolved, failed, or no-patch). Used by
+   *  the orchestrator to know when it is safe to mark the scan COMPLETED. */
+  autoRemediationCompleted: number;
+  /** How many pull requests the automatic pipeline has opened for this
+   *  scan so far — checked against `maxAutoPrsPerScan` before each new PR. */
+  autoPrCount: number;
 }
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';

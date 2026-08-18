@@ -16,6 +16,7 @@ import {
 import { publishScanEvent } from '../ws/scanEventBus.js';
 import { IntegrationNotConfiguredError } from '../utils/errors.js';
 import { parseUnifiedDiff } from '../utils/diffParser.js';
+import { finalizeAutoRemediationChain } from './pipelineOrchestrator.js';
 import type { PrCreationJobData } from '../queues/definitions.js';
 
 /**
@@ -63,9 +64,10 @@ function shortId(uuid: string): string {
 }
 
 export async function processPrCreationJob(
-  data: PrCreationJobData
+  data: PrCreationJobData,
+  ctx: { isLastAttempt: boolean } = { isLastAttempt: true }
 ): Promise<PrCreationResultSummary> {
-  const { patchId } = data;
+  const { patchId, auto } = data;
 
   const patch = await findPatchById(patchId);
   if (!patch) {
@@ -202,6 +204,10 @@ export async function processPrCreationJob(
       'PR-creation job completed'
     );
 
+    if (auto) {
+      await finalizeAutoRemediationChain(finding.scanId);
+    }
+
     return {
       pullRequestId: pullRequest.id,
       githubPrNumber: pr.number,
@@ -219,7 +225,12 @@ export async function processPrCreationJob(
       reason: message,
     });
 
-    if (err instanceof IntegrationNotConfiguredError || err instanceof UnrecoverableError) {
+    const isPermanent = err instanceof IntegrationNotConfiguredError || err instanceof UnrecoverableError;
+    if (auto && (isPermanent || ctx.isLastAttempt)) {
+      await finalizeAutoRemediationChain(finding.scanId);
+    }
+
+    if (isPermanent) {
       throw err;
     }
     // Transient GitHub API errors (rate limit, network blip) are rethrown

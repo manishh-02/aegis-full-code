@@ -12,7 +12,8 @@ export function createPrCreationWorker(): Worker<PrCreationJobData> {
     QUEUE_NAMES.prCreation,
     async (job: Job<PrCreationJobData>) => {
       logger.info({ jobId: job.id, data: job.data }, 'Processing PR-creation job');
-      return processPrCreationJob(job.data);
+      const isLastAttempt = job.attemptsMade + 1 >= (job.opts.attempts ?? 1);
+      return processPrCreationJob(job.data, { isLastAttempt });
     },
     {
       connection,

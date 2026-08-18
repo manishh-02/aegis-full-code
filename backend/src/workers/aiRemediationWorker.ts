@@ -18,7 +18,8 @@ export function createAiRemediationWorker(): Worker<AiRemediationJobData> {
     QUEUE_NAMES.aiRemediation,
     async (job: Job<AiRemediationJobData>) => {
       logger.info({ jobId: job.id, data: job.data }, 'Processing AI remediation job');
-      return processRemediationJob(job.data);
+      const isLastAttempt = job.attemptsMade + 1 >= (job.opts.attempts ?? 1);
+      return processRemediationJob(job.data, { isLastAttempt });
     },
     {
       connection,

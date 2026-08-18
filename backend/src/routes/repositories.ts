@@ -7,6 +7,7 @@ import {
   findRepositoryByGithubId,
   createRepository,
   setWebhookInfo,
+  updateAutoRemediationSettings,
 } from '../db/repositories/repositoryRepository.js';
 import { createScan } from '../db/repositories/scanRepository.js';
 import { getGithubAccessTokenForUser } from '../db/repositories/githubConnectionRepository.js';
@@ -15,6 +16,65 @@ import { AuthorizationError, NotFoundError, ValidationError } from '../utils/err
 import { ingestionQueue } from '../queues/definitions.js';
 import { publishScanEvent } from '../ws/scanEventBus.js';
 import { config } from '../config/env.js';
+import { logger } from '../utils/logger.js';
+import type { Repository, Scan } from '../types/domain.js';
+
+/**
+ * Shared scan-creation logic used by both the manual "Start Scan" button
+ * (`POST /:id/scans`) and the automatic scan-on-import flow
+ * (`POST /import`, see below). Resolves the current HEAD commit SHA of the
+ * repository's default branch via GitHub, creates a real `scans` row pinned
+ * to that commit, enqueues the real `aegis-ingestion` job that kicks off the
+ * rest of the pipeline, and publishes the `SCAN_STARTED` WebSocket event so
+ * the frontend's live pipeline view picks it up immediately — regardless of
+ * whether the scan was started manually or automatically.
+ */
+async function createAndEnqueueScan(
+  repo: Repository,
+  userId: string,
+  triggeredBy: 'manual' | 'import'
+): Promise<Scan> {
+  const token = await getGithubAccessTokenForUser(userId);
+  if (!token) {
+    throw new ValidationError('No GitHub connection found — cannot resolve latest commit SHA');
+  }
+
+  const { Octokit } = await import('@octokit/rest');
+  const octokit = new Octokit({ auth: token });
+  const branchInfo = await octokit.repos.getBranch({
+    owner: repo.owner,
+    repo: repo.name,
+    branch: repo.defaultBranch,
+  });
+
+  const scan = await createScan({
+    repositoryId: repo.id,
+    triggeredBy,
+    triggeredByUserId: userId,
+    branch: repo.defaultBranch,
+    commitSha: branchInfo.data.commit.sha,
+  });
+
+  await ingestionQueue.add(
+    'ingest',
+    {
+      scanId: scan.id,
+      repositoryId: repo.id,
+      branch: repo.defaultBranch,
+      commitSha: branchInfo.data.commit.sha,
+    },
+    // Idempotency: a given scan row should only ever be enqueued for
+    // ingestion once. Keyed on the scan's own id (freshly generated above),
+    // this protects against accidental double-submission (e.g. a retried
+    // HTTP request) rather than against re-scanning the same commit, which
+    // is legitimately allowed on demand.
+    { jobId: `ingest:${scan.id}` }
+  );
+
+  await publishScanEvent('SCAN_STARTED', scan.id, repo.id, { triggeredBy });
+
+  return scan;
+}
 
 export const repositoriesRouter = Router();
 repositoriesRouter.use(requireAuth);
@@ -101,8 +161,25 @@ repositoriesRouter.post('/import', async (req, res, next) => {
       }
     }
 
+    // Automatically kick off the full pipeline the moment a repository is
+    // imported — the user should never have to press a separate "Scan"
+    // button after import. This is best-effort: if scan creation fails for
+    // any reason (e.g. the resolved branch has no commits yet, or GitHub is
+    // briefly unavailable), the import itself still succeeds and the
+    // repository shows up with zero scans; the user can always trigger a
+    // scan manually afterwards via `POST /:id/scans`.
+    let autoScan: Scan | null = null;
+    try {
+      autoScan = await createAndEnqueueScan(repo, req.user!.id, 'import');
+    } catch (scanErr) {
+      logger.error(
+        { err: scanErr, repositoryId: repo.id },
+        'Automatic scan-on-import failed to start — repository imported without an initial scan'
+      );
+    }
+
     const refreshed = await findRepositoryById(repo.id);
-    res.status(201).json(refreshed);
+    res.status(201).json({ ...refreshed, autoScan });
   } catch (err) {
     next(err);
   }
@@ -114,39 +191,53 @@ repositoriesRouter.post('/:id/scans', async (req, res, next) => {
     if (!repo) throw new NotFoundError('Repository');
     if (repo.ownerId !== req.user!.id) throw new AuthorizationError();
 
-    const token = await getGithubAccessTokenForUser(req.user!.id);
-    if (!token) {
-      throw new ValidationError('No GitHub connection found — cannot resolve latest commit SHA');
-    }
-
-    // Resolve the current HEAD commit SHA of the default branch via GitHub
-    // so the scan is pinned to a real, resolvable commit.
-    const { Octokit } = await import('@octokit/rest');
-    const octokit = new Octokit({ auth: token });
-    const branchInfo = await octokit.repos.getBranch({
-      owner: repo.owner,
-      repo: repo.name,
-      branch: repo.defaultBranch,
-    });
-
-    const scan = await createScan({
-      repositoryId: repo.id,
-      triggeredBy: 'manual',
-      triggeredByUserId: req.user!.id,
-      branch: repo.defaultBranch,
-      commitSha: branchInfo.data.commit.sha,
-    });
-
-    await ingestionQueue.add('ingest', {
-      scanId: scan.id,
-      repositoryId: repo.id,
-      branch: repo.defaultBranch,
-      commitSha: branchInfo.data.commit.sha,
-    });
-
-    await publishScanEvent('SCAN_STARTED', scan.id, repo.id, { triggeredBy: 'manual' });
-
+    const scan = await createAndEnqueueScan(repo, req.user!.id, 'manual');
     res.status(201).json(scan);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const autoRemediationSettingsSchema = z
+  .object({
+    autoRemediate: z.boolean().optional(),
+    autoRemediateMinSeverity: z.enum(['critical', 'high', 'medium', 'low', 'info']).optional(),
+    autoRemediateMinConfidence: z.number().min(0).max(1).optional(),
+    maxAutoRemediationsPerScan: z.number().int().min(0).max(100).optional(),
+    autoPrEnabled: z.boolean().optional(),
+    maxAutoPrsPerScan: z.number().int().min(0).max(50).optional(),
+  })
+  .refine((body) => Object.keys(body).length > 0, {
+    message: 'At least one auto-remediation setting must be provided',
+  });
+
+// Auto-remediation configuration for a repository — controls the "sensible
+// production-safe remediation strategy" gate that `embeddingService.ts`'s
+// `maybeStartAutoRemediation` and `validationService.ts`'s auto-PR logic
+// read from (see `pipelineOrchestrator.ts`). Never affects the manual
+// per-finding remediate / per-patch validate triggers, which remain always
+// available regardless of these settings.
+repositoriesRouter.get('/:id/auto-remediation-settings', async (req, res, next) => {
+  try {
+    const repo = await findRepositoryById(req.params.id);
+    if (!repo) throw new NotFoundError('Repository');
+    if (repo.ownerId !== req.user!.id) throw new AuthorizationError();
+    res.json(repo.autoRemediation);
+  } catch (err) {
+    next(err);
+  }
+});
+
+repositoriesRouter.patch('/:id/auto-remediation-settings', async (req, res, next) => {
+  try {
+    const repo = await findRepositoryById(req.params.id);
+    if (!repo) throw new NotFoundError('Repository');
+    if (repo.ownerId !== req.user!.id) throw new AuthorizationError();
+
+    const update = autoRemediationSettingsSchema.parse(req.body);
+    const updated = await updateAutoRemediationSettings(repo.id, update);
+    if (!updated) throw new NotFoundError('Repository');
+    res.json(updated.autoRemediation);
   } catch (err) {
     next(err);
   }

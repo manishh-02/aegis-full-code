@@ -4,7 +4,7 @@ import type { Scan, ScanStage, ScanStageName, ScanStatus } from '../../types/dom
 interface ScanRow {
   id: string;
   repository_id: string;
-  triggered_by: 'webhook' | 'manual' | 'schedule';
+  triggered_by: 'webhook' | 'manual' | 'schedule' | 'import';
   branch: string;
   commit_sha: string;
   status: ScanStatus;
@@ -13,6 +13,9 @@ interface ScanRow {
   started_at: Date | null;
   finished_at: Date | null;
   s3_snapshot_key: string | null;
+  auto_remediation_total: number;
+  auto_remediation_completed: number;
+  auto_pr_count: number;
 }
 
 interface StageRow {
@@ -100,12 +103,15 @@ async function mapScan(row: ScanRow): Promise<Scan> {
     lowCount: Number(counts?.low ?? 0),
     errorMessage: row.error_message,
     s3SnapshotKey: row.s3_snapshot_key,
+    autoRemediationTotal: row.auto_remediation_total,
+    autoRemediationCompleted: row.auto_remediation_completed,
+    autoPrCount: row.auto_pr_count,
   };
 }
 
 export async function createScan(params: {
   repositoryId: string;
-  triggeredBy: 'webhook' | 'manual' | 'schedule';
+  triggeredBy: 'webhook' | 'manual' | 'schedule' | 'import';
   triggeredByUserId?: string | null;
   branch: string;
   commitSha: string;
@@ -165,6 +171,51 @@ export async function updateScanStatus(
  */
 export async function updateScanS3SnapshotKey(scanId: string, s3SnapshotKey: string): Promise<void> {
   await query('UPDATE scans SET s3_snapshot_key = $2 WHERE id = $1', [scanId, s3SnapshotKey]);
+}
+
+/**
+ * Records how many findings the automatic pipeline committed to remediating
+ * right after EMBEDDING finished (0 if auto-remediation is disabled for the
+ * repository or no finding qualified). Called exactly once per scan, from
+ * `embeddingService.ts`.
+ */
+export async function setScanAutoRemediationTotal(scanId: string, total: number): Promise<void> {
+  await query('UPDATE scans SET auto_remediation_total = $2 WHERE id = $1', [scanId, total]);
+}
+
+/**
+ * Atomically increments `auto_remediation_completed` and returns the
+ * post-increment row so the orchestrator (remediation/validation services)
+ * can check "have all auto-remediation chains for this scan finished?"
+ * without a separate read-then-write race between concurrently-completing
+ * findings.
+ */
+export async function incrementScanAutoRemediationCompleted(scanId: string): Promise<Scan | null> {
+  const result = await query<ScanRow>(
+    `UPDATE scans SET auto_remediation_completed = auto_remediation_completed + 1
+     WHERE id = $1 RETURNING *`,
+    [scanId]
+  );
+  return result.rows[0] ? mapScan(result.rows[0]) : null;
+}
+
+/**
+ * Atomically checks-and-increments `auto_pr_count` only if it is still
+ * below `maxAutoPrsPerScan`, in a single SQL statement — this is the
+ * concurrency-safe way to enforce the per-scan PR cap when multiple
+ * validations for the same scan can finish and race to open a PR at
+ * roughly the same time. Returns `true` if the caller is allowed to create
+ * the PR (and the counter was incremented), `false` if the cap was already
+ * reached.
+ */
+export async function tryReserveAutoPrSlot(scanId: string, maxAutoPrsPerScan: number): Promise<boolean> {
+  const result = await query<{ id: string }>(
+    `UPDATE scans SET auto_pr_count = auto_pr_count + 1
+     WHERE id = $1 AND auto_pr_count < $2
+     RETURNING id`,
+    [scanId, maxAutoPrsPerScan]
+  );
+  return result.rows.length > 0;
 }
 
 export async function upsertScanStage(

@@ -16,6 +16,8 @@ import { applyDiffToWorkdir, copyRepoSnapshot, runSandboxedCommand } from './san
 import { analyzeRepository } from '../grpc/engineClient.js';
 import { publishScanEvent } from '../ws/scanEventBus.js';
 import { prCreationQueue, type ValidationJobData } from '../queues/definitions.js';
+import { findRepositoryById } from '../db/repositories/repositoryRepository.js';
+import { finalizeAutoRemediationChain, reserveAutoPrSlot } from './pipelineOrchestrator.js';
 import type { ScanStage } from '../types/domain.js';
 
 /**
@@ -51,9 +53,22 @@ import type { ScanStage } from '../types/domain.js';
  *  6. Persist every step's log output to `validation_runs.logs`, set the
  *     final status, and update `patches.status`
  *     (`validating` -> `passed` | `failed`). On success, hand off to the
- *     `aegis-pr-creation` queue — no worker consumes it yet, same
- *     honestly-incomplete "queue with zero consumer" pattern already used
- *     for ingestion->analysis->embedding->ai-remediation.
+ *     `aegis-pr-creation` queue — `prCreationWorker.ts`/`prCreationService.ts`
+ *     fully exist and open a real GitHub pull request (see that file for
+ *     details); this is a genuine, consumed hand-off, not a queue sitting
+ *     `waiting` forever.
+ *
+ * Auto-pipeline bookkeeping: when this job originated from an automatic
+ * remediation (`data.auto === true`), a passing validation additionally
+ * must respect the repository's `auto_pr_enabled` flag and per-scan
+ * `max_auto_prs_per_scan` cap (reserved atomically via
+ * `reserveAutoPrSlot` so concurrently-passing validations for the same scan
+ * can never race past the cap) before enqueueing PR creation. If PR
+ * creation is skipped for either reason, or the validation fails/errors,
+ * this finding's automatic-remediation chain is reported terminal via
+ * `finalizeAutoRemediationChain` so the scan can eventually be marked
+ * `completed`. Manually-triggered validations (`POST /api/patches/:id/validate`)
+ * are unaffected by any of these caps.
  */
 
 export interface ValidationResultSummary {
@@ -135,8 +150,11 @@ function findingKey(ruleId: string, filePath: string): string {
   return `${ruleId}::${filePath}`;
 }
 
-export async function processValidationJob(data: ValidationJobData): Promise<ValidationResultSummary> {
-  const { patchId } = data;
+export async function processValidationJob(
+  data: ValidationJobData,
+  ctx: { isLastAttempt: boolean } = { isLastAttempt: true }
+): Promise<ValidationResultSummary> {
+  const { patchId, auto } = data;
 
   const patch = await findPatchById(patchId);
   if (!patch) {
@@ -197,6 +215,9 @@ export async function processValidationJob(data: ValidationJobData): Promise<Val
         status: 'failed',
         reason: 'patch_did_not_apply',
       });
+      if (auto) {
+        await finalizeAutoRemediationChain(finding.scanId);
+      }
       return {
         validationRunId: validationRun.id,
         status: 'failed',
@@ -291,11 +312,48 @@ export async function processValidationJob(data: ValidationJobData): Promise<Val
     });
 
     if (status === 'passed') {
-      // Hand off to the PR-creation stage. No worker consumes
-      // `aegis-pr-creation` yet — this job will sit `waiting`, exactly like
-      // every other stage's hand-off did before its consumer existed.
-      await prCreationQueue.add('create-pr', { patchId });
-      await log('Validation passed — enqueued aegis-pr-creation job.');
+      let prEnqueued = false;
+      if (!auto) {
+        // Manually-triggered validation (POST /api/patches/:id/validate):
+        // always hand off to PR creation on a pass, unrestricted by any
+        // per-scan cap — a human explicitly asked for this patch to be
+        // validated, so a resulting PR is expected.
+        await prCreationQueue.add('create-pr', { patchId, auto: false }, { jobId: `create-pr:${patchId}` });
+        await log('Validation passed — enqueued aegis-pr-creation job.');
+        prEnqueued = true;
+      } else {
+        const repository = await findRepositoryById(finding.repositoryId);
+        if (!repository?.autoRemediation.autoPrEnabled) {
+          await log(
+            'Validation passed, but automatic PR creation is disabled for this repository — patch left validated for manual review.'
+          );
+        } else {
+          const gotSlot = await reserveAutoPrSlot(finding.scanId, repository.autoRemediation.maxAutoPrsPerScan);
+          if (!gotSlot) {
+            await log(
+              `Validation passed, but this scan already reached its automatic PR cap ` +
+                `(${repository.autoRemediation.maxAutoPrsPerScan}) — patch left validated for manual review.`
+            );
+          } else {
+            await prCreationQueue.add('create-pr', { patchId, auto: true }, { jobId: `create-pr:${patchId}` });
+            await log('Validation passed — enqueued aegis-pr-creation job (automatic).');
+            prEnqueued = true;
+          }
+        }
+      }
+
+      // If this was an automatic-pipeline validation and PR creation was
+      // NOT enqueued (disabled or capped), the finding's chain has reached
+      // its terminal outcome right here — report it now. If PR creation
+      // WAS enqueued, the chain instead finalizes when prCreationService
+      // finishes (success or failure).
+      if (auto && !prEnqueued) {
+        await finalizeAutoRemediationChain(finding.scanId);
+      }
+    } else if (auto) {
+      // Validation failed (build/tests/regression) — terminal outcome for
+      // this finding's automatic chain, no PR will ever be created for it.
+      await finalizeAutoRemediationChain(finding.scanId);
     }
 
     logger.info(
@@ -324,9 +382,11 @@ export async function processValidationJob(data: ValidationJobData): Promise<Val
       reason: message,
     });
 
-    if (err instanceof UnrecoverableError) {
-      throw err;
+    const isPermanent = err instanceof UnrecoverableError;
+    if (auto && (isPermanent || ctx.isLastAttempt)) {
+      await finalizeAutoRemediationChain(finding.scanId);
     }
+
     throw err;
   } finally {
     // Clean up the per-run sandbox directory regardless of outcome — the

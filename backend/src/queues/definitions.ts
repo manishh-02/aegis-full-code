@@ -51,14 +51,31 @@ export interface EmbeddingJobData {
 
 export interface AiRemediationJobData {
   findingId: string;
+  /**
+   * True when this job was enqueued automatically by the pipeline
+   * orchestrator right after EMBEDDING finished (as opposed to a developer
+   * manually clicking "Generate remediation" via
+   * `POST /api/findings/:id/remediate`). Automatic jobs additionally:
+   *  - auto-enqueue validation on successful patch generation
+   *  - report their terminal outcome back to the scan's auto-remediation
+   *    chain counter (`finalizeAutoRemediationChain`) so the scan can be
+   *    marked `completed` once every automatically-triggered chain finishes
+   */
+  auto?: boolean;
 }
 
 export interface ValidationJobData {
   patchId: string;
+  /** See `AiRemediationJobData.auto` — propagated through the whole chain
+   *  so validationService/prCreationService know whether to respect the
+   *  per-scan auto-PR cap and report chain completion. */
+  auto?: boolean;
 }
 
 export interface PrCreationJobData {
   patchId: string;
+  /** See `AiRemediationJobData.auto`. */
+  auto?: boolean;
 }
 
 export const ingestionQueue = new Queue<IngestionJobData>(QUEUE_NAMES.ingestion, {

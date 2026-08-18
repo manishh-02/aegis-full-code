@@ -8,7 +8,14 @@ import { publishScanEvent } from '../ws/scanEventBus.js';
 import { chunkRepository, type CodeChunk } from './codeChunker.js';
 import { embedBatch } from './embeddingClient.js';
 import { IntegrationNotConfiguredError } from '../utils/errors.js';
-import type { EmbeddingJobData } from '../queues/definitions.js';
+import { isOpenAiConfigured } from '../config/env.js';
+import { aiRemediationQueue, type EmbeddingJobData } from '../queues/definitions.js';
+import { listFindings } from '../db/repositories/findingRepository.js';
+import {
+  beginAutoRemediation,
+  finalizeScanWithNoAutoRemediation,
+  selectFindingsForAutoRemediation,
+} from './pipelineOrchestrator.js';
 import type { ScanStage } from '../types/domain.js';
 
 /**
@@ -27,18 +34,21 @@ import type { ScanStage } from '../types/domain.js';
  *     "success" with zero vectors.
  *  4. Persist embedded chunks into `code_chunks` (pgvector), keyed so
  *     re-scanning unchanged files updates in place rather than duplicating.
- *  5. Mark the EMBEDDING stage + overall scan `completed` and publish
- *     `EMBEDDING_STARTED` / `EMBEDDING_COMPLETED` (or `SCAN_FAILED`) events.
+ *  5. Decide whether to automatically continue the pipeline into
+ *     AI_REMEDIATION: if the repository has `auto_remediate` enabled, select
+ *     qualifying findings (severity/confidence thresholds + per-scan cap —
+ *     see `pipelineOrchestrator.ts` for the full strategy) and enqueue one
+ *     `aegis-ai-remediation` job per selected finding with `auto: true`. If
+ *     auto-remediation is disabled, or zero findings from this scan qualify,
+ *     the scan is marked `completed` immediately after embedding — exactly
+ *     as before, just now via `finalizeScanWithNoAutoRemediation` so the
+ *     AI_REMEDIATION/VALIDATION/PR_CREATION/COMPLETED stage rows are
+ *     explicitly recorded as skipped rather than simply absent.
  *
- * Note: AI remediation (`aegis-ai-remediation`) is NOT automatically
- * enqueued here. Per the existing `POST /api/findings/:id/remediate` route,
- * remediation is a user-triggered, per-finding action (a user reviews
- * findings and chooses which ones to send to the GenAI agent), not an
- * automatic blanket step run against every finding in a scan. So once
- * embedding succeeds, the core automatic scan pipeline
- * (ingest -> analyze -> embed) is complete and the scan is marked
- * `completed` — the RAG index built here is exactly what the later
- * user-triggered AI remediation step will query for context.
+ * Manual, per-finding remediation via `POST /api/findings/:id/remediate`
+ * remains fully available regardless of these settings — this stage only
+ * controls what happens *automatically* right after a scan's embedding
+ * completes.
  */
 
 export interface EmbeddingResultSummary {
@@ -110,9 +120,8 @@ export async function processEmbeddingJob(data: EmbeddingJobData): Promise<Embed
         message: 'No chunkable source files found — nothing to embed',
         finished: true,
       });
-      await updateScanStatus(scanId, 'completed', { finished: true });
       await publishScanEvent('EMBEDDING_COMPLETED', scanId, repositoryId, { chunkCount: 0 });
-      await publishScanEvent('SCAN_COMPLETED', scanId, repositoryId, {});
+      await maybeStartAutoRemediation(scanId, repositoryId);
       return { chunkCount: 0, embeddedCount: 0 };
     }
 
@@ -148,11 +157,11 @@ export async function processEmbeddingJob(data: EmbeddingJobData): Promise<Embed
       message: `Embedded and persisted ${persistedCount} code chunks`,
       finished: true,
     });
-    await updateScanStatus(scanId, 'completed', { finished: true });
     await publishScanEvent('EMBEDDING_COMPLETED', scanId, repositoryId, { chunkCount: persistedCount });
-    await publishScanEvent('SCAN_COMPLETED', scanId, repositoryId, {});
 
     logger.info({ scanId, repositoryId, chunkCount: persistedCount }, 'Embedding stage completed');
+
+    await maybeStartAutoRemediation(scanId, repositoryId);
 
     return { chunkCount: chunks.length, embeddedCount: persistedCount };
   } catch (err) {
@@ -169,5 +178,79 @@ export async function processEmbeddingJob(data: EmbeddingJobData): Promise<Embed
     // so BullMQ's configured exponential-backoff retry (3 attempts) gets a
     // chance to succeed on a later attempt.
     throw err;
+  }
+}
+
+/**
+ * Decides whether this scan's automatic pipeline should continue past
+ * EMBEDDING into AI_REMEDIATION, and either kicks that off or finalizes the
+ * scan as `completed` with an honest reason. See `pipelineOrchestrator.ts`
+ * for the full selection strategy (severity/confidence thresholds, per-scan
+ * cap). Never throws — a failure here (e.g. repository row vanished between
+ * the top of this job and now) degrades to finalizing the scan without
+ * auto-remediation rather than failing an otherwise-successful embedding
+ * job.
+ */
+async function maybeStartAutoRemediation(scanId: string, repositoryId: string): Promise<void> {
+  try {
+    const repository = await findRepositoryById(repositoryId);
+    if (!repository) {
+      await finalizeScanWithNoAutoRemediation(scanId, repositoryId, 'Repository no longer exists');
+      return;
+    }
+
+    if (!isOpenAiConfigured()) {
+      await finalizeScanWithNoAutoRemediation(
+        scanId,
+        repositoryId,
+        'GenAI remediation is not configured (OPENAI_API_KEY missing) — automatic remediation skipped. ' +
+          'Findings can still be remediated manually once OpenAI/Gemini is configured.'
+      );
+      return;
+    }
+
+    if (!repository.autoRemediation.autoRemediate) {
+      await finalizeScanWithNoAutoRemediation(
+        scanId,
+        repositoryId,
+        'Automatic remediation is disabled for this repository — review findings and remediate manually.'
+      );
+      return;
+    }
+
+    const findings = await listFindings({ scanId, limit: 500 });
+    const selected = selectFindingsForAutoRemediation(findings, repository.autoRemediation);
+
+    if (selected.length === 0) {
+      await finalizeScanWithNoAutoRemediation(
+        scanId,
+        repositoryId,
+        `No findings met the automatic-remediation thresholds ` +
+          `(min severity: ${repository.autoRemediation.autoRemediateMinSeverity}, ` +
+          `min confidence: ${repository.autoRemediation.autoRemediateMinConfidence}).`
+      );
+      return;
+    }
+
+    await beginAutoRemediation(scanId, repositoryId, selected);
+    for (const finding of selected) {
+      // One BullMQ job per qualifying finding, deduplicated by a stable
+      // jobId so a worker crash/retry or an accidental double-enqueue can
+      // never spawn two concurrent remediation runs for the same finding.
+      await aiRemediationQueue.add(
+        'remediate',
+        { findingId: finding.id, auto: true },
+        { jobId: `auto-remediate:${finding.id}` }
+      );
+    }
+  } catch (err) {
+    logger.error({ err, scanId, repositoryId }, 'Failed to start automatic remediation phase');
+    await finalizeScanWithNoAutoRemediation(
+      scanId,
+      repositoryId,
+      'Automatic remediation could not be started due to an internal error — findings can still be remediated manually.'
+    ).catch((finalizeErr) => {
+      logger.error({ err: finalizeErr, scanId }, 'Failed to finalize scan after auto-remediation start failure');
+    });
   }
 }

@@ -3,12 +3,13 @@ node_modules/
 **/node_modules/
 
 # Environment
-# NOTE: .env is intentionally tracked in this repo per explicit user
-# instruction — verified to contain zero real secrets (all GITHUB_*/AWS_*/
-# OPENAI_* fields are blank placeholders; DB password and JWT secret are
-# labeled dev-only placeholder values, never real credentials). If real
-# secrets are ever filled in locally, this line should be restored.
-# .env
+# .env holds real integration credentials (GitHub OAuth client secret,
+# OpenAI/Gemini API key, etc.) and must never be pushed to GitHub — per
+# explicit user instruction, it is gitignored here. It stays on disk
+# locally/in the sandbox and untouched by any script (see
+# scripts/dev-recover.sh, which only ever fills in local-only DB/JWT
+# defaults and never overwrites an existing .env).
+.env
 !.env.example
 *.env.local
 

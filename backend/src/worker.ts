@@ -9,6 +9,7 @@ import { createAiRemediationWorker } from './workers/aiRemediationWorker.js';
 import { createValidationWorker } from './workers/validationWorker.js';
 import { createPrCreationWorker } from './workers/prCreationWorker.js';
 import { closeEngineClient } from './grpc/engineClient.js';
+import { startSandboxCleanupLoop } from './services/sandboxCleanupService.js';
 
 /**
  * Standalone Background Worker process entrypoint.
@@ -47,6 +48,13 @@ async function main() {
   const validationWorker = createValidationWorker();
   const prCreationWorker = createPrCreationWorker();
 
+  // Periodic sweep that deletes on-disk repo snapshots
+  // (SANDBOX_WORKDIR/scans/<scanId>/) for scans that finished long enough
+  // ago that nothing downstream could still need them — prevents the
+  // sandbox disk from filling up over the life of a long-running instance.
+  // See sandboxCleanupService.ts for the exact retention/safety rules.
+  const sandboxCleanup = startSandboxCleanupLoop();
+
   logger.info(
     {
       concurrency: {
@@ -72,6 +80,7 @@ async function main() {
 
   async function shutdown(signal: string) {
     logger.info({ signal }, 'Worker process shutting down gracefully...');
+    sandboxCleanup.stop();
     await Promise.all(workers.map((w) => w.close()));
     closeEngineClient();
     process.exit(0);

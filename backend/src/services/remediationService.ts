@@ -9,16 +9,25 @@ import { embedBatch } from './embeddingClient.js';
 import { generateRemediation } from './remediationClient.js';
 import { publishScanEvent } from '../ws/scanEventBus.js';
 import { IntegrationNotConfiguredError } from '../utils/errors.js';
-import type { AiRemediationJobData } from '../queues/definitions.js';
+import { validationQueue, type AiRemediationJobData } from '../queues/definitions.js';
+import { finalizeAutoRemediationChain } from './pipelineOrchestrator.js';
 
 /**
  * AI remediation stage of the Aegis pipeline — the GenAI patch-generation
- * agent. Unlike the ingestion/analysis/embedding stages (which are keyed on
- * scanId), this stage is keyed on findingId: a developer explicitly
- * triggers remediation for one finding at a time via
- * `POST /api/findings/:id/remediate` (see routes/findings.ts), which is
- * already wired and has enqueued into `aiRemediationQueue` since before
- * this worker existed.
+ * agent. This stage is keyed on findingId and can be triggered two ways,
+ * both of which land here with the exact same processing logic:
+ *  - Manually, one finding at a time, via `POST /api/findings/:id/remediate`
+ *    (see routes/findings.ts) — a developer reviews findings and chooses
+ *    which one to send to the GenAI agent. `data.auto` is falsy here.
+ *  - Automatically, for a capped/filtered subset of a scan's findings, via
+ *    `embeddingService.ts`'s `maybeStartAutoRemediation` right after the
+ *    EMBEDDING stage completes (see `pipelineOrchestrator.ts` for the
+ *    selection strategy: severity + confidence thresholds, per-scan cap).
+ *    `data.auto` is `true` here, which additionally makes this job
+ *    auto-enqueue validation on success (see step 6) and report its
+ *    terminal outcome back to the scan's auto-remediation chain counter
+ *    so the scan can be marked `completed` once every automatically
+ *    -triggered finding has been fully processed.
  *
  * Real (not mocked) steps:
  *  1. Look up the finding + its evidence snippet.
@@ -37,9 +46,14 @@ import type { AiRemediationJobData } from '../queues/definitions.js';
  *  5. Persist the generated diff as a `patches` row (status 'pending'),
  *     advance the finding's status, and publish AI_STARTED / AI_TOOL_CALL /
  *     PATCH_GENERATED WebSocket events.
- *  6. Hand off is intentionally NOT automatic to the validation-sandbox
- *     queue yet — that worker does not exist. Once written, applying a
- *     patch to the sandbox will be a similarly explicit next step.
+ *  6. Hand-off: `validationWorker.ts`/`validationService.ts` fully exist and
+ *     run real isolated build/test validation — every successfully
+ *     generated patch (manual OR automatic trigger) is automatically
+ *     enqueued onto `aegis-validation` here, deduplicated by a stable
+ *     `jobId` keyed on the patch. Validation itself is always automatic;
+ *     only whether the ORIGINAL remediation was manually or automatically
+ *     triggered differs, and that only affects whether a scan-level
+ *     "auto-remediation chain" completion is reported at the end.
  *
  * If OPENAI_API_KEY is unset, both the embedding call (RAG retrieval) and
  * the chat-completion call throw IntegrationNotConfiguredError — this
@@ -91,12 +105,24 @@ async function retrieveRagContext(
 }
 
 export async function processRemediationJob(
-  data: AiRemediationJobData
+  data: AiRemediationJobData,
+  ctx: { isLastAttempt: boolean } = { isLastAttempt: true }
 ): Promise<RemediationResultSummary> {
-  const { findingId } = data;
+  const { findingId, auto } = data;
 
   const finding = await findFindingById(findingId);
   if (!finding) {
+    // Note: if this was an automatically-triggered job (auto: true), the
+    // finding's scan-level auto-remediation chain can never be reported as
+    // complete because there is no finding row left to read the scanId
+    // from. This is an extremely narrow edge case (the finding row itself
+    // was deleted between selection and job processing, e.g. a cascading
+    // repository deletion mid-scan) — logged loudly rather than silently
+    // producing a scan stuck at 'running' forever.
+    logger.error(
+      { findingId, auto },
+      'Finding not found for remediation job — its scan auto-remediation chain (if any) cannot be finalized'
+    );
     throw new UnrecoverableError(`Finding ${findingId} not found — cannot process remediation job`);
   }
 
@@ -159,6 +185,9 @@ export async function processRemediationJob(
       await completeAiRun(aiRun.id, result.reasoning || 'Model did not produce a confident patch.');
       await updateFindingStatus(findingId, 'ai_investigating');
       logger.info({ findingId, aiRunId: aiRun.id }, 'Remediation run completed with no patch produced');
+      if (auto) {
+        await finalizeAutoRemediationChain(finding.scanId);
+      }
       return { aiRunId: aiRun.id, patchId: null, patchGenerated: false };
     }
 
@@ -177,7 +206,23 @@ export async function processRemediationJob(
       summary: patch.summary,
     });
 
-    logger.info({ findingId, aiRunId: aiRun.id, patchId: patch.id }, 'Remediation job completed with patch');
+    // Every successfully generated patch — manual or automatic trigger —
+    // is automatically validated in the isolated sandbox. Deduplicated by
+    // a stable jobId keyed on the patch so a retried/duplicate remediation
+    // job can never enqueue two concurrent validation runs for the same
+    // patch.
+    await validationQueue.add('validate', { patchId: patch.id, auto }, { jobId: `validate:${patch.id}` });
+    await updateFindingStatus(findingId, 'validating');
+    await publishScanEvent('VALIDATION_STARTED', finding.scanId, finding.repositoryId, {
+      findingId,
+      patchId: patch.id,
+      auto: Boolean(auto),
+    });
+
+    logger.info(
+      { findingId, aiRunId: aiRun.id, patchId: patch.id },
+      'Remediation job completed with patch; enqueued for validation'
+    );
     return { aiRunId: aiRun.id, patchId: patch.id, patchGenerated: true };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -191,7 +236,17 @@ export async function processRemediationJob(
       reason: message,
     });
 
-    if (err instanceof IntegrationNotConfiguredError || err instanceof UnrecoverableError) {
+    const isPermanent = err instanceof IntegrationNotConfiguredError || err instanceof UnrecoverableError;
+    // Only report this chain terminal once we know BullMQ will not retry:
+    // either the error is permanent (no retry could ever help), or this was
+    // already the last configured attempt. A transient failure that will
+    // still be retried must NOT increment the completed-chain counter, or
+    // the scan could be marked 'completed' while a retry is still pending.
+    if (auto && (isPermanent || ctx.isLastAttempt)) {
+      await finalizeAutoRemediationChain(finding.scanId);
+    }
+
+    if (isPermanent) {
       throw err;
     }
     // Transient errors are rethrown as-is so BullMQ's configured retry can

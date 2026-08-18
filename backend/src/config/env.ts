@@ -94,6 +94,16 @@ const coreSchema = z.object({
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().int().positive().default(120),
 
   SANDBOX_WORKDIR: z.string().default('/tmp/aegis-sandbox'),
+  // How long a finished scan's extracted repo snapshot
+  // (SANDBOX_WORKDIR/scans/<scanId>/repo) is kept on disk before the sweep
+  // in sandboxCleanupService.ts deletes it. Snapshots for scans that are
+  // still pending/running are NEVER deleted regardless of age — only scans
+  // in a terminal state (completed/failed/cancelled) are eligible. Default
+  // is generous enough to allow a developer to manually re-open a recent
+  // scan's validation/patch details without the snapshot having vanished,
+  // while still preventing unbounded disk growth over days/weeks of use.
+  SANDBOX_SNAPSHOT_RETENTION_HOURS: z.coerce.number().int().positive().default(24),
+  SANDBOX_CLEANUP_INTERVAL_MS: z.coerce.number().int().positive().default(30 * 60_000),
   SANDBOX_CPU_LIMIT_SECONDS: z.coerce.number().int().positive().default(60),
   SANDBOX_MEMORY_LIMIT_MB: z.coerce.number().int().positive().default(512),
   SANDBOX_TIMEOUT_MS: z.coerce.number().int().positive().default(120_000),

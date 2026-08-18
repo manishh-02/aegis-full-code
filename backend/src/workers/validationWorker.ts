@@ -12,7 +12,8 @@ export function createValidationWorker(): Worker<ValidationJobData> {
     QUEUE_NAMES.validation,
     async (job: Job<ValidationJobData>) => {
       logger.info({ jobId: job.id, data: job.data }, 'Processing validation job');
-      return processValidationJob(job.data);
+      const isLastAttempt = job.attemptsMade + 1 >= (job.opts.attempts ?? 1);
+      return processValidationJob(job.data, { isLastAttempt });
     },
     {
       connection,

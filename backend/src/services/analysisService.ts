@@ -25,9 +25,11 @@ import type { ScanStage } from '../types/domain.js';
  *  3. Persist the structural result into `analysis_results` and each
  *     finding into `findings` (+ `finding_evidence`), advance the
  *     ANALYSIS scan_stages row, and publish live WebSocket events.
- *  4. Hand off to the next pipeline stage (`aegis-embedding`) — no worker
- *     consumes it yet, so the job will sit `waiting` there, exactly like the
- *     analysis job itself did before this worker existed.
+ *  4. Hand off to the next pipeline stage (`aegis-embedding`), which is
+ *     consumed by a genuine, running worker (see `embeddingWorker.ts` /
+ *     `embeddingService.ts`) that chunks the analyzed source, generates
+ *     embeddings, and — for qualifying findings — automatically continues
+ *     the pipeline into AI remediation.
  *
  * Note on fingerprints: see docs/DECISIONS.md — the engine's own
  * FNV-1a-based `fingerprint` per finding is deliberately NOT threaded into
@@ -163,9 +165,9 @@ export async function processAnalysisJob(data: AnalysisJobData): Promise<Analysi
       findingsCount: result.findings.length,
     });
 
-    // Hand off to the next pipeline stage. No worker consumes
-    // `aegis-embedding` yet — this job will sit `waiting`, exactly like the
-    // analysis job itself did before this worker was written.
+    // Hand off to the next pipeline stage. The `aegis-embedding` queue is
+    // actively consumed by embeddingWorker.ts, which chunks the analyzed
+    // source, generates embeddings, and drives the rest of the pipeline.
     await upsertScanStage(scanId, 'EMBEDDING', { status: 'pending', progress: 0 });
     await embeddingQueue.add('embed', { scanId, repositoryId });
 

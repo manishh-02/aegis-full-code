@@ -36,11 +36,11 @@ import { uploadSnapshotArchive } from './s3Service.js';
  *     (file count, lines of code) while skipping VCS/dependency/build noise.
  *  5. Persist those stats, record the commit, advance the scan_stages row,
  *     and publish live WebSocket events for the frontend's pipeline view.
- *  6. Enqueue the next pipeline stage (`aegis-analysis`) — no analysis worker
- *     consumes it yet (that is the next milestone), so the job will sit
- *     `waiting` in that queue exactly like the ingestion job did before this
- *     worker existed. This is the same honestly-incomplete pattern already
- *     documented in docs/PROGRESS.md, one stage further along.
+ *  6. Enqueue the next pipeline stage (`aegis-analysis`), which is consumed
+ *     by a genuine, running worker (see `analysisWorker.ts` /
+ *     `analysisService.ts`) that calls the C++ analysis engine over gRPC and
+ *     continues the pipeline through embedding, remediation, validation,
+ *     and PR creation.
  *
  * AWS S3 archival (real, via `services/s3Service.ts`): the raw downloaded
  * tarball is uploaded to S3 under `snapshots/{repositoryId}/{scanId}/
@@ -321,10 +321,9 @@ export async function processIngestionJob(data: IngestionJobData): Promise<Inges
       linesOfCode: stats.linesOfCode,
     });
 
-    // Hand off to the next pipeline stage. No worker consumes
-    // `aegis-analysis` yet — this job will sit `waiting`, exactly like the
-    // ingestion job itself did before this worker was written, until the
-    // analysis worker (next milestone, C++ engine + gRPC bridge) exists.
+    // Hand off to the next pipeline stage. The `aegis-analysis` queue is
+    // actively consumed by analysisWorker.ts, which calls the C++ analysis
+    // engine over gRPC and continues the pipeline from there.
     await upsertScanStage(scanId, 'ANALYSIS', { status: 'pending', progress: 0 });
     await analysisQueue.add('analyze', { scanId, repositoryId });
 
