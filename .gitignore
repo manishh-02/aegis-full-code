@@ -82,3 +82,4 @@ backend/src/grpc/generated/
 # Secrets
 *.pem
 *.key
+.github/workflows/ci.yml
