@@ -70,6 +70,12 @@ const coreSchema = z.object({
 
   BACKEND_PORT: z.coerce.number().int().positive().default(4000),
   BACKEND_HOST: z.string().default('0.0.0.0'),
+  // The background worker process (src/worker.ts) never serves the main API,
+  // but it DOES expose a minimal, real (non-fabricated) HTTP health endpoint
+  // on this separate port so container/orchestrator health probes (Docker
+  // HEALTHCHECK, docker-compose, k8s liveness/readiness) have something
+  // genuine to check — see docs/DECISIONS.md ADR on worker healthchecks.
+  WORKER_HEALTH_PORT: z.coerce.number().int().positive().default(4001),
   CORS_ORIGIN: z.string().default('http://localhost:8080'),
   PUBLIC_BASE_URL: z.string().default('http://localhost:4000'),
   FRONTEND_BASE_URL: z.string().default('http://localhost:8080'),

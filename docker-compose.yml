@@ -119,6 +119,10 @@ services:
       ENGINE_GRPC_HOST: engine
       ENGINE_GRPC_PORT: "50051"
       BACKEND_PORT: "4000"
+      # Tells backend/scripts/docker-healthcheck.cjs (baked into the image's
+      # HEALTHCHECK) to probe the real API /health route on BACKEND_PORT —
+      # this container never binds WORKER_HEALTH_PORT.
+      HEALTHCHECK_TARGET: "api"
     ports:
       - "4000:4000"
     command: ["node", "dist/index.js"]
@@ -144,6 +148,16 @@ services:
       REDIS_HOST: redis
       ENGINE_GRPC_HOST: engine
       ENGINE_GRPC_PORT: "50051"
+      WORKER_HEALTH_PORT: "4001"
+      # Tells backend/scripts/docker-healthcheck.cjs (baked into the image's
+      # HEALTHCHECK) to probe the real worker /health route on
+      # WORKER_HEALTH_PORT (see src/services/workerHealthServer.ts) —
+      # this container never binds BACKEND_PORT/4000, so probing that port
+      # (the image's default target) would always report "unhealthy" even
+      # while the worker is processing jobs correctly.
+      HEALTHCHECK_TARGET: "worker"
+    ports:
+      - "4001:4001"
     # Runs the BullMQ background worker (all 6 queues, in-process) instead
     # of the HTTP API — see backend/src/worker.ts, and the
     # aegis-ingestion-worker PM2 app in ecosystem.config.cjs which this

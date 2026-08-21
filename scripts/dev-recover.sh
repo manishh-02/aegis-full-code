@@ -168,6 +168,14 @@ echo "==> Building backend..."
 (cd "$ROOT_DIR/backend" && npm run build)
 
 # ---------------------------------------------------------------------------
+# 7a. Build frontend (the aegis-frontend PM2 app runs `vite preview`, which
+#     serves the built dist/ bundle — it 404s on every route until this has
+#     run at least once; a fresh sandbox reset wipes frontend/dist).
+# ---------------------------------------------------------------------------
+echo "==> Building frontend..."
+(cd "$ROOT_DIR/frontend" && npm run build)
+
+# ---------------------------------------------------------------------------
 # 7b. Build C++ engine (if the engine/ directory exists but hasn't been
 #     configured/built yet in this sandbox instance — a fresh reset wipes
 #     the build/ directory and the apt-installed toolchain, but the

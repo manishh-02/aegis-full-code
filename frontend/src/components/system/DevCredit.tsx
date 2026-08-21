@@ -24,7 +24,7 @@ export function DevCredit({ size = 'sm', className = '' }: { size?: 'sm' | 'md' 
         className="text-violet-glow animate-name-glow shrink-0 group-hover:rotate-12 transition-transform duration-300"
       />
       <span className={`font-display font-semibold tracking-wide text-sheen ${textSize}`}>
-        Crafted by Manish
+        Made by Manish
       </span>
     </motion.span>
   );
