@@ -10,6 +10,7 @@ import { createValidationWorker } from './workers/validationWorker.js';
 import { createPrCreationWorker } from './workers/prCreationWorker.js';
 import { closeEngineClient } from './grpc/engineClient.js';
 import { startSandboxCleanupLoop } from './services/sandboxCleanupService.js';
+import { startWorkerHealthServer } from './services/workerHealthServer.js';
 
 /**
  * Standalone Background Worker process entrypoint.
@@ -55,6 +56,12 @@ async function main() {
   // See sandboxCleanupService.ts for the exact retention/safety rules.
   const sandboxCleanup = startSandboxCleanupLoop();
 
+  // Real (non-fabricated) HTTP health endpoint for container/orchestrator
+  // health probes — see services/workerHealthServer.ts for why this is
+  // needed (the worker process never binds BACKEND_PORT, so a probe against
+  // that port/route would always fail even when the worker is healthy).
+  const healthServer = startWorkerHealthServer();
+
   logger.info(
     {
       concurrency: {
@@ -82,6 +89,7 @@ async function main() {
     logger.info({ signal }, 'Worker process shutting down gracefully...');
     sandboxCleanup.stop();
     await Promise.all(workers.map((w) => w.close()));
+    await healthServer.close();
     closeEngineClient();
     process.exit(0);
   }

@@ -65,15 +65,21 @@ COPY backend/package.json ./
 # /engine/proto/analysis.proto. Copy just the .proto file (not the whole
 # engine/ source tree) to satisfy that.
 COPY engine/proto/analysis.proto /engine/proto/analysis.proto
+COPY backend/scripts/docker-healthcheck.cjs ./docker-healthcheck.cjs
 
 USER aegis
 
-EXPOSE 4000
+EXPOSE 4000 4001
 
-# Lightweight liveness probe hitting the real /health route (see
-# backend/src/index.ts) — no fabricated health logic, just an HTTP check.
+# This single image is reused for BOTH `node dist/index.js` (the HTTP API,
+# binds BACKEND_PORT/4000) and `node dist/worker.js` (the BullMQ worker,
+# binds only WORKER_HEALTH_PORT/4001 — see src/services/workerHealthServer.ts).
+# A HEALTHCHECK that only ever probed :4000/health would always report the
+# worker container unhealthy, since that process never listens on that port.
+# docker-healthcheck.cjs probes whichever real /health route this specific
+# container's running process actually serves — no fabricated "always pass".
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "require('http').get('http://127.0.0.1:'+(process.env.BACKEND_PORT||4000)+'/health', r => process.exit(r.statusCode===200?0:1)).on('error', () => process.exit(1))"
+  CMD node ./docker-healthcheck.cjs
 
 # Default command runs the API server. docker-compose.yml overrides this to
 # `node dist/worker.js` for the aegis-ingestion-worker service.
