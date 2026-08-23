@@ -171,6 +171,27 @@ const optionalSchema = z.object({
   OPENAI_EMBEDDING_MODEL: z.string().optional().default('text-embedding-3-small'),
   AI_MAX_TOOL_CALLS_PER_RUN: z.coerce.number().int().positive().optional().default(12),
   AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(60_000),
+
+  // How many code chunks are sent to the embeddings API per HTTP request.
+  // OpenAI's own embeddings endpoint comfortably handles large batches, but
+  // free-tier Gemini (accessed through the OpenAI-compatible endpoint) has a
+  // much stricter per-minute request/token ceiling. A smaller batch size
+  // means MORE requests for the same repository, but each request is
+  // lighter — tune this down when running against a rate-limited provider.
+  EMBEDDING_BATCH_SIZE: z.coerce.number().int().positive().optional().default(64),
+  // Fixed pause inserted BETWEEN successive embedding batch requests (not
+  // before the first one) to stay under a provider's requests-per-minute
+  // ceiling. 0 (the default) preserves the original no-delay behavior for
+  // providers without strict per-minute limits.
+  EMBEDDING_BATCH_DELAY_MS: z.coerce.number().int().nonnegative().optional().default(0),
+  // Maximum number of in-place retries `embedBatch()` performs for a single
+  // batch when the provider responds with HTTP 429 (rate limited), honoring
+  // the response's `Retry-After` header when present and falling back to
+  // exponential backoff otherwise. This is independent of — and tried
+  // BEFORE — BullMQ's own job-level retry (see `defaultJobOptions` in
+  // `queues/definitions.ts`), so a transient per-minute quota bump is
+  // absorbed within a single job attempt instead of failing the whole scan.
+  EMBEDDING_MAX_RETRIES: z.coerce.number().int().nonnegative().optional().default(3),
 });
 
 const fullSchema = coreSchema.merge(optionalSchema);
