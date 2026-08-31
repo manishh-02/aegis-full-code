@@ -144,10 +144,19 @@ services:
       REDIS_HOST: redis
       ENGINE_GRPC_HOST: engine
       ENGINE_GRPC_PORT: "50051"
+      # Backend/Dockerfile's HEALTHCHECK (shared by this service, since it
+      # reuses the backend image) probes http://127.0.0.1:$BACKEND_PORT/health
+      # inside the container's own network namespace. worker.ts now serves
+      # that route with real DB/Redis/BullMQ-worker checks (see worker.ts) —
+      # this must stay in sync with the port the healthcheck probes.
+      BACKEND_PORT: "4000"
     # Runs the BullMQ background worker (all 6 queues, in-process) instead
     # of the HTTP API — see backend/src/worker.ts, and the
     # aegis-ingestion-worker PM2 app in ecosystem.config.cjs which this
-    # mirrors for containerized deployment.
+    # mirrors for containerized deployment. worker.ts also opens a small
+    # HTTP health-check server on the same BACKEND_PORT (see comment above)
+    # so Docker's shared HEALTHCHECK actually reflects this container's real
+    # health instead of always failing.
     command: ["node", "dist/worker.js"]
 
   frontend:
