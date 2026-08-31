@@ -175,6 +175,24 @@ export async function runSandboxedCommand(params: {
  * it somewhere wrong) and does not require the target directory to actually
  * be a git repository to operate on a plain working tree.
  *
+ * `--recount` is passed to both invocations. Root cause (discovered via
+ * direct reproduction against real AI-generated remediation patches from a
+ * live end-to-end run against OWASP/NodeGoat): the Gemini-based remediation
+ * model reliably gets the actual +/- content of a hunk right but frequently
+ * miscounts the `@@ -oldStart,oldLines +newStart,newLines @@` header's
+ * declared line totals — a well-documented LLM diff-generation failure
+ * mode. Plain `git apply` trusts the header counts and rejects any
+ * mismatch outright as "corrupt patch", even when the hunk body itself is
+ * perfectly well-formed and would apply cleanly. `--recount` tells git to
+ * IGNORE the header's declared counts and instead infer them by actually
+ * inspecting the context/add/remove lines present in the hunk body — this
+ * fixes exactly that failure mode without weakening any of the other
+ * strictness `git apply` provides (context-line matching against the real
+ * file content is completely unaffected by this flag, so a genuinely
+ * stale/hallucinated patch — verified interactively: a patch whose body
+ * assumes surrounding code that isn't actually present in the file — still
+ * correctly fails with a content-mismatch error, not silently misapplied).
+ *
  * Returns `{applied: false, reason}` rather than throwing on a normal
  * "patch does not apply" outcome — that is a legitimate validation-failure
  * result the caller must persist, not a crash.
@@ -188,7 +206,7 @@ export async function applyDiffToWorkdir(params: {
 
   try {
     const check = await runSandboxedCommand({
-      command: `git apply --check "${patchFile}"`,
+      command: `git apply --recount --check "${patchFile}"`,
       cwd: params.workdir,
       timeoutMs: 30_000,
     });
@@ -200,7 +218,7 @@ export async function applyDiffToWorkdir(params: {
     }
 
     const apply = await runSandboxedCommand({
-      command: `git apply "${patchFile}"`,
+      command: `git apply --recount "${patchFile}"`,
       cwd: params.workdir,
       timeoutMs: 30_000,
     });
