@@ -96,6 +96,25 @@ COPY backend/package.json ./
 # engine/ source tree) to satisfy that.
 COPY engine/proto/analysis.proto /engine/proto/analysis.proto
 
+# CRITICAL: `useradd --home /app aegis` above declares /app as aegis's home
+# directory, but every COPY instruction runs as root (COPY has no --chown
+# here) BEFORE `USER aegis` below, so /app and everything under it remained
+# root:root. Root cause discovered via a real live end-to-end validation
+# run: validationService.ts's sandboxed `npm ci` (invoked as uid 999/aegis,
+# inside an `unshare --map-root-user` namespace which does NOT grant real
+# root's filesystem permissions — it only remaps the calling uid to 0 within
+# that new namespace) tried to create its cache dir at $HOME/.npm
+# (= /app/.npm) and failed with "npm error code EACCES ... Your cache
+# folder contains root-owned files", silently turning every validation run
+# into a false test failure regardless of whether the AI-generated patch
+# was correct. Since /app is aegis's declared $HOME, ANY tool a validated
+# repository's build/test scripts invoke that caches state under $HOME
+# (npm, pip, yarn, etc.) would hit the exact same failure — chowning the
+# whole home directory here (not just a single cache subfolder) is the
+# actual root-cause fix, exactly mirroring the /tmp/aegis-sandbox chown
+# pattern above.
+RUN chown -R aegis:aegis /app
+
 USER aegis
 
 EXPOSE 4000

@@ -184,9 +184,17 @@ function parseModelResponse(raw: string): RemediationResult {
   const reasoning = extractDelimited(text, '<<<REASONING>>>', '<<<END_REASONING>>>');
 
   if (diff === null || summary === null) {
+    // Diagnosability: this is a genuine model-formatting deviation (it did
+    // not follow the requested delimiter format), not something to hide.
+    // Include a bounded snippet of the actual raw response in the error so
+    // it is visible in ai_runs.error_message / logs for real debugging,
+    // instead of a bare "missing sections" message that gives no way to
+    // tell WHY it deviated (e.g. declined entirely in prose, used code
+    // fences instead, truncated mid-response by a token limit, etc.).
+    const rawSnippet = raw.length > 800 ? `${raw.slice(0, 800)}...[truncated, ${raw.length} chars total]` : raw;
     throw new UpstreamServiceError(
       'openai-chat',
-      'Model response was missing required <<<DIFF>>> or <<<SUMMARY>>> delimited sections'
+      `Model response was missing required <<<DIFF>>> or <<<SUMMARY>>> delimited sections. Raw response: ${rawSnippet}`
     );
   }
 
