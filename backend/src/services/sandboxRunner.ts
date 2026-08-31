@@ -202,7 +202,25 @@ export async function applyDiffToWorkdir(params: {
   diff: string;
 }): Promise<{ applied: boolean; reason: string | null }> {
   const patchFile = path.join(params.workdir, '..', `patch-${Date.now()}.diff`);
-  await fsp.writeFile(patchFile, params.diff, 'utf-8');
+  // Root cause discovered via direct byte-level inspection of a real
+  // AI-generated diff pulled straight out of Postgres (not a
+  // terminal/psql copy-paste, which silently reintroduces a trailing
+  // newline and masks this bug): the model's `diff` string frequently has
+  // NO trailing newline after the final hunk line. `git apply` parses a
+  // unified diff line-by-line and requires the last line of a hunk to be
+  // newline-terminated to correctly recognize it as complete context —
+  // without it, git's parser fails before context-matching even begins,
+  // surfacing as "error: corrupt patch at line N" (exit 128) pointing at
+  // the FINAL line of the hunk. This is a distinct failure mode from the
+  // header-miscount bug `--recount` (above) fixes, and from a genuine
+  // content/context mismatch (exit 1, "patch failed") — both of which
+  // were previously conflated with this one under the same "corrupt
+  // patch" symptom in earlier debugging sessions. Ensuring the file
+  // written to disk always ends with exactly one trailing newline fixes
+  // it unconditionally: a diff that already ends with '\n' is written
+  // unchanged; a diff missing it gets exactly one appended.
+  const normalizedDiff = params.diff.endsWith('\n') ? params.diff : `${params.diff}\n`;
+  await fsp.writeFile(patchFile, normalizedDiff, 'utf-8');
 
   try {
     const check = await runSandboxedCommand({
