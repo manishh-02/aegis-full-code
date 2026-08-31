@@ -146,8 +146,38 @@ async function detectProjectCommands(rootDir: string): Promise<ProjectCommands> 
   return { kind: 'none', installCmd: null, buildCmd: null, testCmd: null };
 }
 
-function findingKey(ruleId: string, filePath: string): string {
-  return `${ruleId}::${filePath}`;
+/**
+ * Root cause fixed here (discovered via a real live end-to-end run against
+ * OWASP/NodeGoat): the original key was `ruleId::filePath` only. Multiple
+ * INDEPENDENT findings for the same rule frequently occur in the same file
+ * — e.g. app/data/profile-dao.js has separate AEGIS-CPX-001 (high
+ * cyclomatic complexity) findings for BOTH the `ProfileDAO` constructor AND
+ * the unrelated `updateUser` function. With a file-level-only key, fixing
+ * ONE of those two functions still left the OTHER (unrelated, unpatched)
+ * function's finding present in the fresh re-analysis under the identical
+ * `ruleId::filePath` key, so `resolved` was computed as `false` even for a
+ * patch that had correctly and completely fixed its actual target —
+ * observed directly: 3/3 patches in a full E2E run got past `git apply`
+ * AND passed their real build/test steps, then were STILL marked
+ * `status: 'failed'` purely because of this false-negative resolution
+ * check, even though the intended fix was genuinely present in the
+ * patched tree.
+ *
+ * Fix: include `title` in the key. The engine's finding titles for
+ * function-scoped rules (complexity, architecture) already embed the
+ * function/symbol name (e.g. "High cyclomatic complexity in function
+ * 'ProfileDAO'"), which remains stable across a patch that edits lines
+ * WITHIN that function's body (the normal case) even though exact line
+ * numbers shift — exactly the same line-shift-tolerance rationale already
+ * documented above for why line numbers alone aren't used. For findings
+ * whose title has no per-instance distinguishing text (e.g. generic
+ * file-wide rules), this key is no more coarse than the original
+ * ruleId+filePath key ever was — it can only ever disambiguate MORE
+ * precisely, never less, so this is a strict precision improvement with
+ * no regression risk.
+ */
+function findingKey(ruleId: string, filePath: string, title: string): string {
+  return `${ruleId}::${filePath}::${title}`;
 }
 
 export async function processValidationJob(
@@ -287,15 +317,16 @@ export async function processValidationJob(
       analyzeRepository({ scanId: finding.scanId, repositoryId: finding.repositoryId, repoPath: sandboxDir }),
     ]);
 
-    const baselineKeys = new Set(baselineFindings.map((f) => findingKey(f.ruleId, f.filePath)));
-    const freshKeys = new Set(freshResult.findings.map((f) => findingKey(f.ruleId, f.filePath)));
-    const targetKey = findingKey(finding.ruleId, finding.filePath);
+    const baselineKeys = new Set(baselineFindings.map((f) => findingKey(f.ruleId, f.filePath, f.title)));
+    const freshKeys = new Set(freshResult.findings.map((f) => findingKey(f.ruleId, f.filePath, f.title)));
+    const targetKey = findingKey(finding.ruleId, finding.filePath, finding.title);
 
     const resolved = !freshKeys.has(targetKey);
     const newKeys = [...freshKeys].filter((k) => !baselineKeys.has(k));
     // Heuristic, documented above: a "regression" is any newly-appeared
-    // finding (by ruleId+filePath, since exact line numbers legitimately
-    // shift after a patch) that was not present in the original scan.
+    // finding (by ruleId+filePath+title, since exact line numbers
+    // legitimately shift after a patch) that was not present in the
+    // original scan.
     const regression = newKeys.length > 0;
 
     await log(
