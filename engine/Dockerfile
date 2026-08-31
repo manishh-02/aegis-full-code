@@ -74,7 +74,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     netcat-openbsd \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system aegis && useradd --system --gid aegis --home /app aegis
+    && groupadd --system aegis && useradd --system --gid aegis --home /app aegis \
+    # Pre-create SANDBOX_WORKDIR (see .env / config/env.ts, default
+    # /tmp/aegis-sandbox) with aegis:aegis ownership BEFORE `USER aegis`
+    # below. This is the mount point of the `aegis_sandbox_workdir` named
+    # volume shared with the `worker` service in docker-compose.yml. Docker
+    # preserves an image layer's pre-existing directory ownership when a
+    # NEW named volume is first mounted over that path, so baking the
+    # correct ownership in here (instead of letting Docker default it to
+    # root:root) is what lets this non-root `aegis` (uid 999) process
+    # actually read the repo snapshots the worker container writes there,
+    # via the gRPC AnalyzeRepository repo_path argument.
+    && mkdir -p /tmp/aegis-sandbox && chown -R aegis:aegis /tmp/aegis-sandbox
 
 WORKDIR /app
 COPY --from=build /src/build/aegis_engine_server ./aegis_engine_server

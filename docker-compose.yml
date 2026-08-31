@@ -71,6 +71,20 @@ services:
       AEGIS_ENGINE_PORT: "50051"
     ports:
       - "50051:50051"
+    # CRITICAL: the engine is a SEPARATE container from worker/backend with
+    # its own isolated filesystem. worker.ts's ingestion/validation stages
+    # write extracted repo snapshots + sandbox validation checkouts to
+    # SANDBOX_WORKDIR (default /tmp/aegis-sandbox, see config/env.ts) on
+    # the HOST-shared named volume below, then call the engine over gRPC
+    # with a `repo_path` that is only meaningful if the engine can see the
+    # exact same directory tree. Without this shared volume, every
+    # AnalyzeRepository call silently returns fileCount:0/findingsCount:0
+    # (the engine's repo_walker sees `!fs::exists(root)` and returns an
+    # empty WalkResult — no error is thrown, so this failure mode is
+    # invisible unless someone inspects the actual analysis_results row).
+    # This mount MUST stay in sync with SANDBOX_WORKDIR in .env / env.ts.
+    volumes:
+      - aegis_sandbox_workdir:/tmp/aegis-sandbox
 
   # One-shot migration runner — NOT started automatically by `docker compose
   # up` (profile: tools). Run explicitly before first boot / after pulling
@@ -150,6 +164,12 @@ services:
       # that route with real DB/Redis/BullMQ-worker checks (see worker.ts) —
       # this must stay in sync with the port the healthcheck probes.
       BACKEND_PORT: "4000"
+    # Shares the same on-disk sandbox root as the `engine` service (see the
+    # long comment on `engine.volumes` above) — this worker is what
+    # actually writes the extracted repo snapshots / validation checkouts
+    # under SANDBOX_WORKDIR that the engine then reads by path over gRPC.
+    volumes:
+      - aegis_sandbox_workdir:/tmp/aegis-sandbox
     # Runs the BullMQ background worker (all 6 queues, in-process) instead
     # of the HTTP API — see backend/src/worker.ts, and the
     # aegis-ingestion-worker PM2 app in ecosystem.config.cjs which this
@@ -172,3 +192,7 @@ services:
 volumes:
   aegis_postgres_data:
   aegis_redis_data:
+  # Shared between `worker` and `engine` (see comments on those services)
+  # so gRPC AnalyzeRepository calls can actually see the repo_path the
+  # worker just extracted a scan snapshot / validation checkout into.
+  aegis_sandbox_workdir:

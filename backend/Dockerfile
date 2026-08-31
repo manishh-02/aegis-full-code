@@ -56,6 +56,20 @@ WORKDIR /app
 # Run as a dedicated, unprivileged user (never root) inside the container.
 RUN groupadd --system aegis && useradd --system --gid aegis --home /app aegis
 
+# Pre-create SANDBOX_WORKDIR (see .env / config/env.ts, default
+# /tmp/aegis-sandbox) with aegis:aegis ownership BEFORE `USER aegis` below.
+# This directory is also declared as the `aegis_sandbox_workdir` named
+# volume mount point in docker-compose.yml (shared with the `engine`
+# service). Docker preserves an image layer's pre-existing directory
+# ownership/permissions when a NEW named volume is first mounted over that
+# path, so baking the correct ownership in here (rather than leaving it to
+# default to root:root when Docker auto-creates the volume) is what allows
+# the non-root `aegis` (uid 999) process to actually read/write into the
+# shared sandbox volume at runtime. Without this, ingestionService.ts /
+# validationService.ts fail with EACCES the moment they try to extract a
+# repo snapshot into the volume.
+RUN mkdir -p /tmp/aegis-sandbox && chown -R aegis:aegis /tmp/aegis-sandbox
+
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY backend/package.json ./
