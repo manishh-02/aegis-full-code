@@ -83,13 +83,29 @@ CRITICAL RULES for constructing the diff:
   surrounding lines you'd need to reference are correct, return an empty diff instead of
   guessing.
 
-Respond with ONLY a JSON object (no markdown fences, no prose outside the JSON) matching
-this exact shape:
-{
-  "reasoning": "<your step-by-step analysis of the root cause and fix approach, 2-6 sentences>",
-  "diff": "<a valid unified diff (--- a/path\\n+++ b/path\\n@@ ... @@\\n...) that applies cleanly to the file at its given path; if you cannot confidently produce a safe fix, return an empty string here>",
-  "summary": "<one-sentence human-readable summary of what the patch changes>"
-}`;
+OUTPUT FORMAT — read carefully, this is not JSON:
+A unified diff routinely contains regex metacharacters and other backslash sequences
+(\\d, \\., \\s, \\b, \\", etc.) that are NOT valid JSON string escapes. Requiring you to
+JSON-escape an entire diff body is exactly what has caused your previous responses to be
+rejected as malformed JSON. To eliminate that failure mode entirely, respond with ONLY the
+following plain-text, delimiter-based format — no JSON, no markdown fences, nothing before
+the first delimiter or after the last one:
+
+<<<REASONING>>>
+<your step-by-step analysis of the root cause and fix approach, 2-6 sentences>
+<<<END_REASONING>>>
+<<<DIFF>>>
+<a valid unified diff (--- a/path
++++ b/path
+@@ ... @@
+...) that applies cleanly to the file at its given path, written EXACTLY as raw diff text
+with NO escaping of any character whatsoever — backslashes, quotes, and regex characters
+must appear completely literally, exactly as they appear in the actual file. If you cannot
+confidently produce a safe fix, leave this section completely empty.>
+<<<END_DIFF>>>
+<<<SUMMARY>>>
+<one-sentence human-readable summary of what the patch changes>
+<<<END_SUMMARY>>>`;
 
 function buildUserPrompt(ctx: RemediationContext): string {
   const relatedSection = ctx.relatedChunks.length
@@ -126,38 +142,58 @@ ${relatedSection}
 Produce the JSON response now.`;
 }
 
+/**
+ * Root cause this replaces: the model was previously asked to return a JSON
+ * object with the diff as a JSON string value. A unified diff routinely
+ * contains regex metacharacters (\d, \., \s, \b) and literal backslash/quote
+ * sequences that are NOT valid JSON escapes — the model frequently emitted
+ * these completely literally (as it must, to keep the diff byte-correct),
+ * which made `JSON.parse` throw "Bad escaped character in JSON" even though
+ * the diff content itself was perfectly correct. This is a wire-format bug,
+ * not a model-quality bug: JSON string escaping and literal diff/regex text
+ * are fundamentally incompatible without an escaping step neither side was
+ * doing. Fix: use a plain-text, delimiter-based format (see SYSTEM_PROMPT)
+ * where the diff body is extracted as a raw substring — no escaping, no
+ * parsing step that can choke on a literal backslash.
+ */
+function extractDelimited(raw: string, startTag: string, endTag: string): string | null {
+  const startIdx = raw.indexOf(startTag);
+  if (startIdx === -1) return null;
+  const contentStart = startIdx + startTag.length;
+  const endIdx = raw.indexOf(endTag, contentStart);
+  if (endIdx === -1) return null;
+  // Strip exactly one leading and one trailing newline (the delimiter-adjacent
+  // formatting newlines), not all leading/trailing whitespace, so indentation
+  // inside the diff body itself is never altered.
+  let content = raw.slice(contentStart, endIdx);
+  if (content.startsWith('\n')) content = content.slice(1);
+  if (content.endsWith('\n')) content = content.slice(0, -1);
+  return content;
+}
+
 function parseModelResponse(raw: string): RemediationResult {
-  let jsonText = raw.trim();
+  let text = raw.trim();
   // Defensively strip markdown code fences if the model added them anyway.
-  const fenceMatch = jsonText.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/);
+  const fenceMatch = text.match(/^```(?:\w+)?\s*([\s\S]*?)\s*```$/);
   if (fenceMatch) {
-    jsonText = fenceMatch[1];
+    text = fenceMatch[1];
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch (err) {
+
+  const diff = extractDelimited(text, '<<<DIFF>>>', '<<<END_DIFF>>>');
+  const summary = extractDelimited(text, '<<<SUMMARY>>>', '<<<END_SUMMARY>>>');
+  const reasoning = extractDelimited(text, '<<<REASONING>>>', '<<<END_REASONING>>>');
+
+  if (diff === null || summary === null) {
     throw new UpstreamServiceError(
       'openai-chat',
-      `Model response was not valid JSON: ${err instanceof Error ? err.message : String(err)}`
+      'Model response was missing required <<<DIFF>>> or <<<SUMMARY>>> delimited sections'
     );
   }
-  if (
-    typeof parsed !== 'object' ||
-    parsed === null ||
-    typeof (parsed as Record<string, unknown>).diff !== 'string' ||
-    typeof (parsed as Record<string, unknown>).summary !== 'string'
-  ) {
-    throw new UpstreamServiceError(
-      'openai-chat',
-      'Model response JSON was missing required fields (diff, summary)'
-    );
-  }
-  const obj = parsed as Record<string, unknown>;
+
   return {
-    reasoning: typeof obj.reasoning === 'string' ? obj.reasoning : '',
-    diff: obj.diff as string,
-    summary: obj.summary as string,
+    reasoning: reasoning ?? '',
+    diff,
+    summary,
   };
 }
 
@@ -170,7 +206,13 @@ export async function generateRemediation(ctx: RemediationContext): Promise<Reme
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user', content: buildUserPrompt(ctx) },
       ],
-      response_format: { type: 'json_object' },
+      // NOTE: intentionally NOT using response_format: json_object — the
+      // response is now a plain-text delimited format (see SYSTEM_PROMPT /
+      // parseModelResponse), specifically because forcing JSON previously
+      // required escaping the diff body, and literal regex/backslash
+      // sequences inside real diffs are not valid JSON escapes. Forcing
+      // json_object mode here would also make the API reject a prompt that
+      // doesn't ask for JSON in some model/SDK versions.
       temperature: 0.2,
     });
     const content = response.choices[0]?.message?.content;
