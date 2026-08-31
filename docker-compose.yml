@@ -170,6 +170,20 @@ services:
     # under SANDBOX_WORKDIR that the engine then reads by path over gRPC.
     volumes:
       - aegis_sandbox_workdir:/tmp/aegis-sandbox
+    # CRITICAL: backend/src/services/sandboxRunner.ts calls
+    # `unshare --user --map-root-user -n` to give each patch-validation run
+    # its own isolated user+network namespace (real network isolation, not
+    # iptables). This unprivileged-userns-clone syscall was verified working
+    # in the bare sandbox shell, but Docker's DEFAULT seccomp profile blocks
+    # the underlying clone(CLONE_NEWUSER) flag for containerized processes
+    # even when the kernel itself allows unprivileged user namespaces —
+    # every validation run failed with "unshare: unshare failed: Operation
+    # not permitted" without this. CAP_SYS_ADMIN is the minimal, verified
+    # fix (confirmed working as the exact non-root aegis/uid-999 user this
+    # container runs as) — it does NOT disable seccomp wholesale and does
+    # NOT run the container as more broadly privileged/root.
+    cap_add:
+      - SYS_ADMIN
     # Runs the BullMQ background worker (all 6 queues, in-process) instead
     # of the HTTP API — see backend/src/worker.ts, and the
     # aegis-ingestion-worker PM2 app in ecosystem.config.cjs which this
