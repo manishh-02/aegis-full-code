@@ -9,6 +9,7 @@ void run_tarjan_tests();
 void run_aho_corasick_tests();
 void run_lru_cache_tests();
 void run_dependency_graph_tests();
+void run_security_scanner_tests();
 
 int main() {
   std::cout << "=== aegis_core_tests ===" << std::endl;
@@ -16,6 +17,7 @@ int main() {
   run_aho_corasick_tests();
   run_lru_cache_tests();
   run_dependency_graph_tests();
+  run_security_scanner_tests();
   std::cout << "=== ALL TESTS PASSED ===" << std::endl;
   return 0;
 }

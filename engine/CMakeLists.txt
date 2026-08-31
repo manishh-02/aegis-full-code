@@ -113,6 +113,7 @@ add_executable(aegis_core_tests
   tests/test_aho_corasick.cpp
   tests/test_lru_cache.cpp
   tests/test_dependency_graph.cpp
+  tests/test_security_scanner.cpp
 )
 target_link_libraries(aegis_core_tests PRIVATE aegis_core)
 enable_testing()
