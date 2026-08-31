@@ -141,17 +141,77 @@ export function parseUnifiedDiff(diffText: string): FileDiff[] {
 }
 
 /**
- * Applies a single file's parsed hunks against its current full text
- * content, producing the new full text. Hunks are applied in order of
- * ascending `oldStart` (unified diffs are always emitted in that order,
- * but we sort defensively). Context-line mismatches are tolerated with a
- * warning-free best-effort splice (the hunk's own line-count bookkeeping,
- * not a fuzzy content search, drives where each hunk's edit window sits) —
- * this mirrors how `git apply` with default fuzz behaves for machine
- * -generated diffs against the exact base revision they were generated
- * from, which is always the case here (the patch was generated against
- * this same finding's commit).
+ * Root cause fixed here (discovered via a real end-to-end run against
+ * github.com/manishh-02/newww: the model emitted a hunk header
+ * `@@ -10,7 +10,7 @@` whose declared `oldStart` (line 10) did NOT match
+ * where its context/removed lines (`int* arr = new int[5];` etc.) actually
+ * occur in the real file (line 5) — the same well-documented LLM
+ * header-miscounting failure mode already fixed on the validation-sandbox
+ * path via `git apply --recount`). The PREVIOUS version of this function
+ * blindly trusted `hunk.oldStart` to position the splice with zero content
+ * verification, so a miscounted header caused it to splice the hunk's
+ * add/remove lines at the WRONG location in the file — silently producing
+ * genuinely corrupt, non-compiling output (duplicated declarations, a
+ * dangling unmatched `}`) that still got persisted, validated (validation
+ * uses the separate, correct `git apply --recount` path and had already
+ * legitimately passed against a DIFFERENT, correctly-applied copy of the
+ * same patch) and pushed as a real GitHub PR. Since `patches.diff` is one
+ * fixed string reused by both the validation-sandbox worker (git apply)
+ * and this PR-creation path (this function), the two paths can silently
+ * diverge if this function doesn't apply the SAME "verify content, trust
+ * position only as a hint" discipline `git apply` does.
+ *
+ * Fix: for each hunk, search for the exact byte-for-byte matching sequence
+ * of pre-image lines (context + removed, in order) starting at the
+ * header's declared position and expanding outward (matching `git apply`'s
+ * own default fuzz-search behavior) rather than trusting the header
+ * blindly. If no matching location is found anywhere in the file, this
+ * throws instead of guessing — a hunk that cannot be verified against the
+ * real content must never be silently spliced in at a wrong offset.
  */
+const HUNK_LOCATE_SEARCH_RADIUS = 200;
+
+function findHunkAnchor(originalLines: string[], hunk: DiffHunk, searchFrom: number): number {
+  const preImage = hunk.lines
+    .filter((l) => l.type === 'context' || l.type === 'remove')
+    .map((l) => l.text);
+
+  const matchesAt = (idx: number): boolean => {
+    if (idx < 0 || idx + preImage.length > originalLines.length) return false;
+    for (let i = 0; i < preImage.length; i++) {
+      if (originalLines[idx + i] !== preImage[i]) return false;
+    }
+    return true;
+  };
+
+  const hinted = Math.max(0, hunk.oldStart - 1);
+  if (matchesAt(hinted)) return hinted;
+
+  // Header's declared position didn't match — search outward from the hint
+  // (and from the natural next-cursor position) for the real location,
+  // exactly like git apply's context-fuzz search does. This tolerates a
+  // miscounted header without ever guessing blindly: only an EXACT,
+  // byte-for-byte pre-image match is accepted.
+  const candidates = new Set<number>([hinted, searchFrom]);
+  for (let offset = 1; offset <= HUNK_LOCATE_SEARCH_RADIUS; offset++) {
+    candidates.add(hinted + offset);
+    candidates.add(hinted - offset);
+    candidates.add(searchFrom + offset);
+    candidates.add(searchFrom - offset);
+  }
+  for (const idx of candidates) {
+    if (matchesAt(idx)) return idx;
+  }
+
+  throw new Error(
+    `Could not locate a matching position for hunk "@@ -${hunk.oldStart},${hunk.oldLines} ` +
+      `+${hunk.newStart},${hunk.newLines} @@" — its context/removed lines do not match the ` +
+      `actual file content at or near the declared line (searched +/-${HUNK_LOCATE_SEARCH_RADIUS} ` +
+      `lines). Refusing to splice at an unverified position rather than risk silently ` +
+      `corrupting the file.`
+  );
+}
+
 export function applyHunksToContent(originalContent: string, hunks: DiffHunk[]): string {
   const originalLines = originalContent.length > 0 ? originalContent.split(/\r?\n/) : [];
   const sortedHunks = [...hunks].sort((a, b) => a.oldStart - b.oldStart);
@@ -160,8 +220,9 @@ export function applyHunksToContent(originalContent: string, hunks: DiffHunk[]):
   let cursor = 0; // 0-based index into originalLines of the next unconsumed line
 
   for (const hunk of sortedHunks) {
-    const hunkStartIdx = Math.max(0, hunk.oldStart - 1);
-    // Copy through any untouched lines between the cursor and this hunk's start.
+    const hunkStartIdx = findHunkAnchor(originalLines, hunk, cursor);
+    // Copy through any untouched lines between the cursor and this hunk's
+    // verified start.
     while (cursor < hunkStartIdx && cursor < originalLines.length) {
       resultLines.push(originalLines[cursor]);
       cursor += 1;

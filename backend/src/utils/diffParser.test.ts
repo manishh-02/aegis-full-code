@@ -168,6 +168,97 @@ describe('applyHunksToContent', () => {
   it('returns the original content unchanged when there are no hunks', () => {
     expect(applyHunksToContent('unchanged content', [])).toBe('unchanged content');
   });
+
+  /**
+   * Regression for a real, live end-to-end bug found while testing against
+   * github.com/manishh-02/newww: the AI-generated hunk header declared
+   * `oldStart: 10`, but the hunk's actual context/removed lines
+   * ("int* arr = new int[5];" etc.) really occur at line 5 of the file —
+   * the same LLM header-miscounting failure mode already handled on the
+   * validation-sandbox path via `git apply --recount`. Blindly trusting
+   * `oldStart` here spliced the hunk's add/remove lines at the wrong
+   * offset, producing corrupted output (a duplicated declaration and a
+   * dangling unmatched brace) that was NOT caught until inspecting the
+   * real GitHub PR content this pipeline pushed. This test locks in the
+   * fix: `applyHunksToContent` must locate each hunk by verifying its
+   * actual pre-image content against the file, not by trusting a
+   * possibly-wrong header line number.
+   */
+  it('locates a hunk by content when its header oldStart is wrong (LLM miscounting)', () => {
+    const original = [
+      '#include <iostream>',
+      '#include <cstring>',
+      '',
+      'int main() {',
+      '    int* arr = new int[5];',
+      '',
+      '    for (int i = 0; i <= 5; i++) {',
+      '        arr[i] = i;',
+      '    }',
+      '',
+      '    char src[] = "This string is too long";',
+      '    char dest[5];',
+      '',
+      '    strcpy(dest, src);',
+      '',
+      '    delete[] arr;',
+      '',
+      '    return 0;',
+      '}',
+    ].join('\n');
+
+    // Header claims the hunk starts at line 10, but its actual
+    // context/removed lines really start at line 5 -- a miscounted header.
+    const hunks = [
+      {
+        oldStart: 10,
+        oldLines: 7,
+        newStart: 10,
+        newLines: 7,
+        lines: [
+          { type: 'context' as const, text: '    int* arr = new int[5];' },
+          { type: 'context' as const, text: '' },
+          { type: 'context' as const, text: '    for (int i = 0; i <= 5; i++) {' },
+          { type: 'context' as const, text: '        arr[i] = i;' },
+          { type: 'context' as const, text: '    }' },
+          { type: 'context' as const, text: '' },
+          { type: 'remove' as const, text: '    char src[] = "This string is too long";' },
+          { type: 'remove' as const, text: '    char dest[5];' },
+          { type: 'remove' as const, text: '' },
+          { type: 'remove' as const, text: '    strcpy(dest, src);' },
+          { type: 'add' as const, text: '    std::string src = "This string is too long";' },
+          { type: 'add' as const, text: '    std::string dest = src;' },
+        ],
+      },
+    ];
+
+    const result = applyHunksToContent(original, hunks);
+    // No duplicated "int* arr" declaration, no leftover strcpy, and the
+    // trailing "delete[] arr; ... return 0; }" tail is preserved intact.
+    expect(result).not.toContain('strcpy(');
+    expect((result.match(/int\* arr = new int\[5\];/g) ?? []).length).toBe(1);
+    expect(result).toContain('std::string src = "This string is too long";');
+    expect(result).toContain('    delete[] arr;');
+    expect(result).toContain('    return 0;');
+    expect(result.trim().endsWith('}')).toBe(true);
+  });
+
+  it('throws instead of silently corrupting when a hunk cannot be matched anywhere in the file', () => {
+    const original = 'line1\nline2\nline3';
+    const hunks = [
+      {
+        oldStart: 2,
+        oldLines: 1,
+        newStart: 2,
+        newLines: 1,
+        lines: [
+          { type: 'remove' as const, text: 'this line does not exist in the file' },
+          { type: 'add' as const, text: 'replacement' },
+        ],
+      },
+    ];
+    expect(() => applyHunksToContent(original, hunks)).toThrow(/Could not locate a matching position/);
+  });
 });
 
 describe('applyFileDiff', () => {
