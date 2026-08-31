@@ -1,7 +1,9 @@
 #include "aegis/python_analyzer.hpp"
 
+#include <algorithm>
 #include <regex>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 #include "aegis/hashing.hpp"
@@ -39,15 +41,126 @@ bool matches_any(const std::string& text, const std::vector<std::regex>& pattern
   return false;
 }
 
+std::vector<std::string> split_lines(const std::string& content) {
+  std::vector<std::string> lines;
+  std::istringstream stream(content);
+  std::string line;
+  while (std::getline(stream, line)) lines.push_back(line);
+  return lines;
+}
+
+bool is_comment_line(const std::string& line) {
+  const size_t first_non_ws = line.find_first_not_of(" \t");
+  return first_non_ws != std::string::npos && line[first_non_ws] == '#';
+}
+
+// Given the full set of lines and the line index + column of the opening
+// '(' of a call expression, return the (0-based, inclusive) line index
+// where that call's parentheses balance back to zero — i.e. the line
+// that closes the call, possibly several lines later. This lets a
+// multi-line call such as:
+//     session.execute(
+//         text(f"""
+//             ... {code} ...
+//         """)).first()
+// be treated as one statement unit when looking for a "dynamic
+// construction" signal that doesn't live on the same physical line as
+// the sink call itself. This is the same "AST-lite" span-tracking idea
+// used by find_function_spans() for C/C++ (brace-balance instead of
+// paren-balance) — see docs/DECISIONS.md ("2026-08-30"). Capped at a
+// small number of lines to bound cost and avoid runaway on malformed or
+// pathological input.
+int find_statement_end_line(const std::vector<std::string>& lines, int start_line,
+                             size_t start_col) {
+  int balance = 0;
+  bool opened = false;
+  const int max_lines = 20;
+  const int last = std::min(static_cast<int>(lines.size()) - 1, start_line + max_lines - 1);
+  for (int i = start_line; i <= last; ++i) {
+    const std::string& l = lines[i];
+    size_t col = (i == start_line) ? start_col : 0;
+    for (; col < l.size(); ++col) {
+      if (l[col] == '(') {
+        balance++;
+        opened = true;
+      } else if (l[col] == ')') {
+        balance--;
+      }
+    }
+    if (opened && balance <= 0) return i;
+  }
+  return last;
+}
+
+std::string join_lines(const std::vector<std::string>& lines, int first, int last) {
+  std::string out;
+  for (int i = first; i <= last && i < static_cast<int>(lines.size()); ++i) {
+    out += lines[i];
+    out += '\n';
+  }
+  return out;
+}
+
+std::string trim(const std::string& s) {
+  const size_t begin = s.find_first_not_of(" \t\r");
+  if (begin == std::string::npos) return "";
+  const size_t end = s.find_last_not_of(" \t\r");
+  return s.substr(begin, end - begin + 1);
+}
+
+// Scans `from pickle import a, b as c, ...` statements and returns the
+// set of *local* identifier names bound to pickle's loads()/load()
+// functions in this file. This lets AEGIS-PY-003 catch bare
+// `loads(untrusted)` calls in files that wrote `from pickle import
+// loads` instead of `import pickle` — a real pattern found while
+// testing against manuelz120/extremely-vulnerable-flask-app's
+// routes/account.py (`from pickle import dumps, loads` then a bare
+// `loads(b64decode(preferences))` call further down the file).
+std::unordered_set<std::string> collect_bare_pickle_deserialize_names(
+    const std::vector<std::string>& lines) {
+  std::unordered_set<std::string> names;
+  static const std::regex import_re(R"(^\s*from\s+pickle\s+import\s+(.+)$)");
+  static const std::regex token_re(R"(\s*(\w+)(?:\s+as\s+(\w+))?\s*)");
+
+  for (const auto& line : lines) {
+    std::smatch import_match;
+    if (!std::regex_match(line, import_match, import_re)) continue;
+
+    std::string rest = import_match[1].str();
+    // Strip a trailing comment, if any.
+    const size_t hash_pos = rest.find('#');
+    if (hash_pos != std::string::npos) rest = rest.substr(0, hash_pos);
+
+    std::stringstream tokens(rest);
+    std::string token;
+    while (std::getline(tokens, token, ',')) {
+      std::smatch token_match;
+      if (!std::regex_match(token, token_match, token_re)) continue;
+      const std::string original_name = token_match[1].str();
+      const std::string alias = token_match[2].str();
+      if (original_name == "loads" || original_name == "load") {
+        names.insert(alias.empty() ? original_name : alias);
+      }
+    }
+  }
+  return names;
+}
+
 }  // namespace
 
 std::vector<Finding> analyze_python(const std::string& relative_path,
                                      const std::string& content) {
   std::vector<Finding> findings;
+  const std::vector<std::string> lines = split_lines(content);
+  const int n = static_cast<int>(lines.size());
 
   // --- AEGIS-PY-001: SQL injection via dynamically-built query --------
+  // Sink names cover both raw DB-API cursors (cursor/cur/db/conn/
+  // connection.execute) and SQLAlchemy's session.execute(), which is the
+  // real-world shape found in manuelz120/extremely-vulnerable-flask-app's
+  // routes/signup.py (session.execute(text(f"""..."""))).
   static const std::regex sql_sink_re(
-      R"(\b(?:cursor|cur|db|conn|connection)\s*\.\s*execute(?:many)?\s*\()");
+      R"(\b(?:cursor|cur|db|conn|connection|session)\s*\.\s*execute(?:many)?\s*\()");
   static const std::vector<std::regex> dynamic_construction = {
       std::regex(R"(\bf['"])"),               // f-string
       std::regex(R"(['"]\s*\+|\+\s*['"])"),    // string concatenation
@@ -77,27 +190,49 @@ std::vector<Finding> analyze_python(const std::string& relative_path,
       std::regex(R"(\bparam)", std::regex::icase),
   };
 
-  std::istringstream stream(content);
-  std::string line;
-  int line_no = 0;
-  while (std::getline(stream, line)) {
-    ++line_no;
+  // Names locally bound to pickle's loads()/load() via
+  // `from pickle import loads` (with or without an `as` alias) — used to
+  // catch bare `loads(...)` calls that don't carry a `pickle.` prefix.
+  const std::unordered_set<std::string> bare_pickle_names =
+      collect_bare_pickle_deserialize_names(lines);
+
+  for (int idx = 0; idx < n; ++idx) {
+    const std::string& line = lines[idx];
+    const int line_no = idx + 1;
 
     // Skip lines that are pure comments — reduces false positives from
     // example code left in docstrings/comments.
-    const size_t first_non_ws = line.find_first_not_of(" \t");
-    if (first_non_ws != std::string::npos && line[first_non_ws] == '#') continue;
+    if (is_comment_line(line)) continue;
 
-    if (std::regex_search(line, sql_sink_re) && matches_any(line, dynamic_construction)) {
-      findings.push_back(make_finding(
-          "AEGIS-PY-001", "SQL injection via dynamically-built query",
-          "A database query is built by concatenating/formatting a string "
-          "directly into cursor.execute()/executemany() rather than using "
-          "parameterized placeholders. If any part of the interpolated "
-          "value can be influenced by a user, this allows arbitrary SQL "
-          "injection (CWE-89). Use parameterized queries instead, e.g. "
-          "cursor.execute(\"SELECT * FROM t WHERE id = %s\", (value,)).",
-          FindingSeverity::Critical, "CWE-89", 0.6, relative_path, line_no, line));
+    // --- AEGIS-PY-001 -------------------------------------------------
+    // Treat the sink call as a single statement spanning however many
+    // lines its parentheses take to balance (see find_statement_end_line
+    // above), then look for a dynamic-construction signal anywhere in
+    // that span — not just on the sink's own line. This is what lets a
+    // multi-line `session.execute(text(f"""..."""))` be recognized as
+    // one unit instead of requiring the f-string marker to sit on the
+    // exact same physical line as `.execute(`.
+    std::smatch sink_match;
+    if (std::regex_search(line, sink_match, sql_sink_re)) {
+      const size_t open_paren_col =
+          static_cast<size_t>(sink_match.position(0)) + sink_match.length(0) - 1;
+      const int end_line = find_statement_end_line(lines, idx, open_paren_col);
+      const std::string statement = join_lines(lines, idx, end_line);
+      if (matches_any(statement, dynamic_construction)) {
+        findings.push_back(make_finding(
+            "AEGIS-PY-001", "SQL injection via dynamically-built query",
+            "A database query is built by concatenating/formatting a string "
+            "directly into an execute()/executemany() call (including "
+            "SQLAlchemy's session.execute(text(...))) rather than using "
+            "parameterized placeholders/bound parameters. If any part of "
+            "the interpolated value can be influenced by a user, this "
+            "allows arbitrary SQL injection (CWE-89). Use parameterized "
+            "queries instead, e.g. cursor.execute(\"SELECT * FROM t WHERE "
+            "id = %s\", (value,)) or session.execute(text(\"... WHERE id = "
+            ":id\"), {\"id\": value}).",
+            FindingSeverity::Critical, "CWE-89", 0.6, relative_path, line_no,
+            trim(line)));
+      }
     }
 
     const bool dynamic = matches_any(line, dynamic_construction);
@@ -145,6 +280,32 @@ std::vector<Finding> analyze_python(const std::string& relative_path,
           "supplied by that source (CWE-502). Use a safe serialization "
           "format (e.g. JSON) for any data that isn't fully trusted.",
           FindingSeverity::High, "CWE-502", 0.5, relative_path, line_no, line));
+    } else if (!bare_pickle_names.empty()) {
+      // Bare `loads(...)`/`load(...)` call bound via
+      // `from pickle import loads` — requires the match not be preceded
+      // by a '.' (which would mean it's some_other_module.loads(), not
+      // the bare imported name) or by a word character (which would mean
+      // it's part of a longer identifier like `reloads(`). std::regex's
+      // ECMAScript flavor has no lookbehind, so this is expressed as "the
+      // character before the name is either the start of the line or
+      // something that is neither a dot nor a word character".
+      for (const auto& name : bare_pickle_names) {
+        const std::regex bare_call_re("(?:^|[^.\\w])(" + name + ")\\s*\\(");
+        if (std::regex_search(line, bare_call_re)) {
+          findings.push_back(make_finding(
+              "AEGIS-PY-003", "Insecure deserialization via pickle (bare import)",
+              "This file imports pickle's " + name + "() directly (`from "
+              "pickle import ...`) and calls it without the `pickle.` "
+              "prefix. Like pickle.loads()/pickle.load(), this executes "
+              "arbitrary code embedded in the pickled stream during "
+              "deserialization — unpickling data from an untrusted source "
+              "is equivalent to running arbitrary code supplied by that "
+              "source (CWE-502). Use a safe serialization format (e.g. "
+              "JSON) for any data that isn't fully trusted.",
+              FindingSeverity::High, "CWE-502", 0.5, relative_path, line_no, line));
+          break;
+        }
+      }
     }
 
     std::smatch open_match;

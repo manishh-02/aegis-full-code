@@ -100,6 +100,95 @@ void test_pickle_loads_detected() {
   std::cout << "[PASS] test_pickle_loads_detected" << std::endl;
 }
 
+// Regression test for a real-world gap found by testing against the
+// genuinely-cloned manuelz120/extremely-vulnerable-flask-app repository
+// (routes/signup.py): a SQLAlchemy session.execute(text(f"""..."""))
+// call where the f-string interpolation lives on a *different physical
+// line* than the `.execute(` call itself, inside a multi-line statement.
+void test_sqlalchemy_multiline_fstring_sql_injection_detected() {
+  const std::string content =
+      "def validate_token(code, session):\n"
+      "    result = session.execute(\n"
+      "        text(f\"\"\"\n"
+      "            SELECT id, code FROM t WHERE code = '{code}'\n"
+      "        \"\"\")).first()\n"
+      "    return result\n";
+
+  const auto findings = aegis::analyze_python("vuln_sqlalchemy.py", content);
+  assert(has_rule(findings, "AEGIS-PY-001"));
+  for (const auto& f : findings) {
+    if (f.rule_id == "AEGIS-PY-001") {
+      assert(f.cwe == "CWE-89");
+      assert(f.start_line == 2);
+    }
+  }
+  std::cout << "[PASS] test_sqlalchemy_multiline_fstring_sql_injection_detected" << std::endl;
+}
+
+void test_sqlalchemy_parameterized_multiline_not_flagged() {
+  const std::string content =
+      "def validate_token(code, session):\n"
+      "    result = session.execute(\n"
+      "        text(\"SELECT id, code FROM t WHERE code = :code\"),\n"
+      "        {\"code\": code}).first()\n"
+      "    return result\n";
+
+  const auto findings = aegis::analyze_python("clean_sqlalchemy.py", content);
+  assert(!has_rule(findings, "AEGIS-PY-001"));
+  std::cout << "[PASS] test_sqlalchemy_parameterized_multiline_not_flagged" << std::endl;
+}
+
+// Regression test for a real-world gap found by testing against the same
+// repository's routes/account.py: `from pickle import dumps, loads` then
+// a bare `loads(b64decode(preferences))` call with no `pickle.` prefix.
+void test_bare_pickle_loads_import_detected() {
+  const std::string content =
+      "from pickle import dumps, loads\n"
+      "from base64 import b64decode\n\n"
+      "def get_preferences(preferences):\n"
+      "    return loads(b64decode(preferences))\n";
+
+  const auto findings = aegis::analyze_python("vuln_bare_pickle.py", content);
+  assert(has_rule(findings, "AEGIS-PY-003"));
+  for (const auto& f : findings) {
+    if (f.rule_id == "AEGIS-PY-003") {
+      assert(f.cwe == "CWE-502");
+      assert(f.start_line == 5);
+    }
+  }
+  std::cout << "[PASS] test_bare_pickle_loads_import_detected" << std::endl;
+}
+
+// A bare `loads(...)` call is only insecure-deserialization when the
+// name was actually imported from pickle. Importing `loads` from `json`
+// (safe deserialization) must not be flagged.
+void test_bare_json_loads_import_not_flagged() {
+  const std::string content =
+      "from json import loads\n\n"
+      "def get_preferences(preferences):\n"
+      "    return loads(preferences)\n";
+
+  const auto findings = aegis::analyze_python("clean_bare_json.py", content);
+  assert(!has_rule(findings, "AEGIS-PY-003"));
+  std::cout << "[PASS] test_bare_json_loads_import_not_flagged" << std::endl;
+}
+
+// A function merely named `reloads` (contains "loads" as a substring but
+// isn't the imported name itself) must not be flagged as a call to the
+// bare-imported pickle loads().
+void test_similarly_named_function_not_flagged() {
+  const std::string content =
+      "from pickle import loads\n\n"
+      "def reloads(x):\n"
+      "    return x * 2\n\n"
+      "def compute(x):\n"
+      "    return reloads(x)\n";
+
+  const auto findings = aegis::analyze_python("clean_similar_name.py", content);
+  assert(!has_rule(findings, "AEGIS-PY-003"));
+  std::cout << "[PASS] test_similarly_named_function_not_flagged" << std::endl;
+}
+
 void test_path_traversal_via_request_param_detected() {
   const std::string content =
       "def download(request):\n"
@@ -148,6 +237,11 @@ void run_python_analyzer_tests() {
   test_yaml_load_without_safe_loader_detected();
   test_yaml_safe_load_not_flagged();
   test_pickle_loads_detected();
+  test_sqlalchemy_multiline_fstring_sql_injection_detected();
+  test_sqlalchemy_parameterized_multiline_not_flagged();
+  test_bare_pickle_loads_import_detected();
+  test_bare_json_loads_import_not_flagged();
+  test_similarly_named_function_not_flagged();
   test_path_traversal_via_request_param_detected();
   test_open_with_literal_path_not_flagged();
   test_clean_file_produces_zero_findings();
