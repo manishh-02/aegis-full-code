@@ -157,6 +157,41 @@ void test_where_with_literal_value_not_flagged() {
   std::cout << "[PASS] test_where_with_literal_value_not_flagged" << std::endl;
 }
 
+// Regression test for a false positive found while re-verifying the
+// AEGIS-JS-005 fix against the real OWASP/NodeGoat repository:
+// app/data/allocations-dao.js has an entire commented-out $where example
+// wrapped in a /* ... */ block comment (dead code demonstrating the fix),
+// with no per-line '//' or '*' prefix recognized by the old comment-skip
+// logic. Must not be flagged.
+void test_where_inside_block_comment_not_flagged() {
+  const std::string content =
+      "function getByUserIdAndThreshold(userId, threshold) {\n"
+      "  if (threshold) {\n"
+      "    /*\n"
+      "    // Fix for A1 - 2 NoSQL Injection - escape properly\n"
+      "    const parsedThreshold = parseInt(threshold, 10);\n"
+      "    if (parsedThreshold >= 0 && parsedThreshold <= 99) {\n"
+      "      return {$where: `this.userId == ${userId} && this.stocks > ${parsedThreshold}`};\n"
+      "    }\n"
+      "    */\n"
+      "    return { $where: `this.userId == ${userId} && this.stocks > '${threshold}'` };\n"
+      "  }\n"
+      "}\n";
+
+  const auto findings = aegis::analyze_javascript("mixed_comment.js", content);
+  int js005_count = 0;
+  for (const auto& f : findings) {
+    if (f.rule_id == "AEGIS-JS-005") {
+      ++js005_count;
+      // Only the live (uncommented) $where on line 10 should be flagged,
+      // not the one at line 7 inside the block comment.
+      assert(f.start_line == 10);
+    }
+  }
+  assert(js005_count == 1);
+  std::cout << "[PASS] test_where_inside_block_comment_not_flagged" << std::endl;
+}
+
 void test_clean_file_produces_zero_findings() {
   const std::string content =
       "function add(a, b) {\n"
@@ -182,5 +217,6 @@ void run_javascript_analyzer_tests() {
   test_merge_of_fixed_object_not_flagged();
   test_nosql_injection_via_where_detected();
   test_where_with_literal_value_not_flagged();
+  test_where_inside_block_comment_not_flagged();
   test_clean_file_produces_zero_findings();
 }

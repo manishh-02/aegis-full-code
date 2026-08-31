@@ -85,13 +85,48 @@ std::vector<Finding> analyze_javascript(const std::string& relative_path,
   std::istringstream stream(content);
   std::string line;
   int line_no = 0;
+  // Tracks whether the scan is currently inside a /* ... */ block comment
+  // that opened on an earlier line and hasn't closed yet. Without this,
+  // dead/example code left inside a block comment (e.g. NodeGoat's
+  // allocations-dao.js, which has an entire commented-out $where example
+  // wrapped in /* ... */ with no per-line '//' or '*' prefix) would be
+  // scanned as if it were live code, producing a false positive. This
+  // is a simple state machine, not a real tokenizer/lexer, so it does
+  // not attempt to understand '/*'/'*/' appearing inside string/template
+  // literals — an intentionally disclosed limitation consistent with the
+  // rest of this heuristic ("AST-lite") analyzer.
+  bool in_block_comment = false;
   while (std::getline(stream, line)) {
     ++line_no;
+
+    if (in_block_comment) {
+      const size_t close_pos = line.find("*/");
+      if (close_pos == std::string::npos) continue;
+      in_block_comment = false;
+      // Continue scanning whatever remains on the line after the '*/'.
+      line = line.substr(close_pos + 2);
+    }
 
     const size_t first_non_ws = line.find_first_not_of(" \t");
     if (first_non_ws != std::string::npos &&
         (line.compare(first_non_ws, 2, "//") == 0 || line.compare(first_non_ws, 1, "*") == 0)) {
       continue;
+    }
+
+    const size_t open_pos = line.find("/*");
+    if (open_pos != std::string::npos) {
+      const size_t close_pos = line.find("*/", open_pos + 2);
+      if (close_pos == std::string::npos) {
+        // Block comment opens here and doesn't close on this same line —
+        // scan only the portion before it, then suppress subsequent
+        // lines until the closing '*/' is found.
+        line = line.substr(0, open_pos);
+        in_block_comment = true;
+      } else {
+        // Single-line /* ... */ — remove it and keep scanning the rest
+        // of the line (handles e.g. `foo(/* comment */ bar)`).
+        line = line.substr(0, open_pos) + line.substr(close_pos + 2);
+      }
     }
 
     if (std::regex_search(line, sql_sink_re) && matches_any(line, dynamic_construction)) {

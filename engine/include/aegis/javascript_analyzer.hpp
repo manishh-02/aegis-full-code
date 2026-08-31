@@ -42,6 +42,13 @@ namespace aegis {
 //     (req.params/req.query/req.body/req.headers), not real taint
 //     analysis, and will miss input reached through an intermediate
 //     variable or a non-Express-style framework.
+//   - Comment handling is a simple line-scanning state machine (skips
+//     '//'/'*'-prefixed lines and tracks /* ... */ block-comment state
+//     across lines) rather than a real tokenizer, so it does not
+//     understand '/*'/'*/'/'//' appearing inside a string or template
+//     literal — this can rarely cause a line to be mis-classified as
+//     comment/non-comment on pathological input containing those
+//     character sequences inside quotes.
 std::vector<Finding> analyze_javascript(const std::string& relative_path,
                                          const std::string& content);
 
