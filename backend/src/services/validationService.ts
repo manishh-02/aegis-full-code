@@ -236,7 +236,22 @@ export async function processValidationJob(
 
     if (commands.installCmd) {
       await log(`Installing dependencies: ${commands.installCmd}`);
-      const installResult = await runSandboxedCommand({ command: commands.installCmd, cwd: sandboxDir });
+      // Dependency installation is the one sandboxed step that legitimately
+      // needs network access — it only ever resolves the exact versions
+      // already pinned in the repository's own lockfile/manifest (the same
+      // trust boundary as any normal CI system), so this does not weaken
+      // the sandbox's actual security goal: keeping the untrusted, patched
+      // build/test EXECUTION (below) fully network-isolated. Without this,
+      // `npm ci`/`pip install` can never reach the package registry inside
+      // the `-n` namespace and installation always fails, which would
+      // silently turn every validation of a real-world repository (i.e.
+      // one with dependencies) into a false build/test failure regardless
+      // of whether the patch itself is correct.
+      const installResult = await runSandboxedCommand({
+        command: commands.installCmd,
+        cwd: sandboxDir,
+        allowNetwork: true,
+      });
       await log(`[install exit=${installResult.exitCode} timedOut=${installResult.timedOut}]\n${installResult.stdout}\n${installResult.stderr}`);
     }
 

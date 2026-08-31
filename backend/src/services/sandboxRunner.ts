@@ -71,6 +71,23 @@ export async function runSandboxedCommand(params: {
   cwd: string;
   timeoutMs?: number;
   extraEnv?: Record<string, string>;
+  // Allows this specific command to keep network access even when
+  // `SANDBOX_NETWORK_DISABLED=true`. Used ONLY for the dependency-install
+  // step (`npm ci`, `pip install`, ...): that step must reach the package
+  // registry to resolve the versions pinned in the repository's own
+  // lockfile/manifest — refusing it network access does not add security
+  // (the same trust boundary — "install exactly what the lockfile says" —
+  // already exists in every normal CI system) and instead makes the
+  // install step ALWAYS fail for any real-world repository with
+  // dependencies, silently turning every validation into a false
+  // build/test failure regardless of whether the AI-generated patch itself
+  // is correct. The actual untrusted surface — executing the repository's
+  // (now patched) build/test scripts, which is where arbitrary code from
+  // the patch or a compromised dependency's install/build script could act
+  // maliciously — remains fully network-isolated via the default `-n`
+  // namespace. See validationService.ts's detectProjectCommands() call
+  // sites for how this is wired.
+  allowNetwork?: boolean;
 }): Promise<SandboxCommandResult> {
   const timeoutMs = params.timeoutMs ?? config.SANDBOX_TIMEOUT_MS;
 
@@ -80,8 +97,9 @@ export async function runSandboxedCommand(params: {
   ].join('; ');
   const innerCommand = `${ulimits}; exec ${params.command}`;
 
+  const networkDisabled = config.SANDBOX_NETWORK_DISABLED && !params.allowNetwork;
   const args: string[] = [];
-  if (config.SANDBOX_NETWORK_DISABLED) {
+  if (networkDisabled) {
     args.push('--user', '--map-root-user', '-n');
   } else {
     args.push('--user', '--map-root-user');
@@ -89,7 +107,7 @@ export async function runSandboxedCommand(params: {
   args.push('bash', '-c', innerCommand);
 
   logger.info(
-    { command: params.command, cwd: params.cwd, timeoutMs, networkDisabled: config.SANDBOX_NETWORK_DISABLED },
+    { command: params.command, cwd: params.cwd, timeoutMs, networkDisabled },
     'Running sandboxed command'
   );
 

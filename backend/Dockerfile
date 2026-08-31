@@ -53,6 +53,22 @@ FROM node:20-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
+# `git` is REQUIRED at runtime, not just build-time: sandboxRunner.ts's
+# applyDiffToWorkdir() shells out to `git apply --check` / `git apply`
+# inside the isolated `unshare` namespace to validate AI-generated patches
+# before they are ever proposed as a PR (see validationService.ts). The
+# node:20-slim base image does NOT ship git, so every patch-validation run
+# would fail at this step with "git: command not found" even after the
+# CAP_SYS_ADMIN/unshare fix (docker-compose.yml) makes `unshare` itself
+# succeed — this silently defeats the entire validation stage without ever
+# throwing an obviously-diagnostic error (the raw stderr just says
+# "not found", easy to mis-read as a PATH issue). Installed here (not just
+# in a build stage) because it's the runtime image that actually executes
+# validation.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 # Run as a dedicated, unprivileged user (never root) inside the container.
 RUN groupadd --system aegis && useradd --system --gid aegis --home /app aegis
 

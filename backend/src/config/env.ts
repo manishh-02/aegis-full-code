@@ -165,6 +165,22 @@ const optionalSchema = z.object({
   OPENAI_EMBEDDING_MODEL: z.string().optional().default('text-embedding-3-small'),
   AI_MAX_TOOL_CALLS_PER_RUN: z.coerce.number().int().positive().optional().default(12),
   AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(60_000),
+
+  // Embedding-provider rate-limit protection. Google's Gemini free tier
+  // enforces a strict PER-MODEL, PER-MINUTE request ceiling (observed:
+  // "EmbedContentRequestsPerMinutePerUserPerProjectPerModel-FreeTier" = 100
+  // req/min for gemini-embedding-001) that is entirely separate from
+  // OpenAI's own limits. A modest repository (~90 chunks) sent as a couple
+  // of large batches can still collide with that ceiling once BullMQ's
+  // automatic retries are factored in. These three knobs let the batch
+  // size and inter-batch pacing be tuned per-provider without a code
+  // change, and let embedBatch() retry a single 429 in-place (honoring the
+  // provider's own Retry-After hint when present) instead of forcing the
+  // entire embedding job to fail and re-run via BullMQ's job-level backoff
+  // — which would needlessly re-embed already-succeeded batches too.
+  EMBEDDING_BATCH_SIZE: z.coerce.number().int().positive().optional().default(20),
+  EMBEDDING_BATCH_DELAY_MS: z.coerce.number().int().min(0).optional().default(2_000),
+  EMBEDDING_MAX_RETRIES: z.coerce.number().int().min(0).optional().default(5),
 });
 
 const fullSchema = coreSchema.merge(optionalSchema);

@@ -8,7 +8,7 @@ import { publishScanEvent } from '../ws/scanEventBus.js';
 import { chunkRepository, type CodeChunk } from './codeChunker.js';
 import { embedBatch } from './embeddingClient.js';
 import { IntegrationNotConfiguredError } from '../utils/errors.js';
-import { isOpenAiConfigured } from '../config/env.js';
+import { config, isOpenAiConfigured } from '../config/env.js';
 import { aiRemediationQueue, type EmbeddingJobData } from '../queues/definitions.js';
 import { listFindings } from '../db/repositories/findingRepository.js';
 import {
@@ -56,10 +56,9 @@ export interface EmbeddingResultSummary {
   embeddedCount: number;
 }
 
-// OpenAI's embeddings endpoint accepts many inputs per call; batching keeps
-// request count (and therefore latency/rate-limit exposure) low while
-// staying well under typical payload-size limits.
-const EMBEDDING_BATCH_SIZE = 64;
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function extractLocalSnapshotPath(stages: ScanStage[]): string | null {
   const ingestion = stages.find((s) => s.name === 'INGESTION');
@@ -67,13 +66,31 @@ function extractLocalSnapshotPath(stages: ScanStage[]): string | null {
   return typeof path === 'string' ? path : null;
 }
 
+/**
+ * Embeds all chunks in small sequential batches, pacing requests with an
+ * inter-batch delay (`EMBEDDING_BATCH_DELAY_MS`) so a full repository scan
+ * stays under the embedding provider's per-minute request ceiling. Google's
+ * Gemini free tier enforces exactly such a ceiling per-model
+ * (~100 req/min); OpenAI's own limits are far higher, so a smaller batch
+ * size + short delay costs negligible latency there while being the
+ * difference between success and repeated 429s against Gemini. Both knobs
+ * are configurable via `.env` (`EMBEDDING_BATCH_SIZE`,
+ * `EMBEDDING_BATCH_DELAY_MS`) without a code change; `embedBatch()` itself
+ * additionally retries a single 429 in-place, so this pacing is a
+ * complementary, proactive layer rather than the only defense.
+ */
 async function embedChunksInBatches(
   chunks: CodeChunk[],
   onProgress: (embeddedCount: number, total: number) => Promise<void>
 ): Promise<number[][]> {
+  const batchSize = config.EMBEDDING_BATCH_SIZE;
+  const batchDelayMs = config.EMBEDDING_BATCH_DELAY_MS;
   const allEmbeddings: number[][] = [];
-  for (let i = 0; i < chunks.length; i += EMBEDDING_BATCH_SIZE) {
-    const batch = chunks.slice(i, i + EMBEDDING_BATCH_SIZE);
+  for (let i = 0; i < chunks.length; i += batchSize) {
+    if (i > 0 && batchDelayMs > 0) {
+      await sleep(batchDelayMs);
+    }
+    const batch = chunks.slice(i, i + batchSize);
     const vectors = await embedBatch(batch.map((c) => c.content));
     allEmbeddings.push(...vectors);
     await onProgress(allEmbeddings.length, chunks.length);
