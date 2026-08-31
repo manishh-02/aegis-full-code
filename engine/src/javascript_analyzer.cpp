@@ -72,6 +72,16 @@ std::vector<Finding> analyze_javascript(const std::string& relative_path,
   static const std::regex merge_sink_re(
       R"(\b(?:Object\.assign|_\.merge|merge|deepMerge|extend)\s*\(\s*\{?\s*\}?\s*,?\s*[\w.]*req\.body)");
 
+  // --- AEGIS-JS-005: NoSQL injection via $where with interpolation ---
+  // Real-world pattern found by testing against OWASP/NodeGoat's
+  // app/data/allocations-dao.js: `{$where: `this.userId == ${parsedUserId}
+  // && this.stocks > '${threshold}'`}`. MongoDB's $where operator runs
+  // its string value as raw JavaScript against every document, so any
+  // interpolated value that can be influenced by a user allows arbitrary
+  // NoSQL/JS injection (CWE-943), the NoSQL analogue of AEGIS-JS-001's
+  // SQL injection check.
+  static const std::regex where_sink_re(R"(\$where\s*:)");
+
   std::istringstream stream(content);
   std::string line;
   int line_no = 0;
@@ -131,6 +141,20 @@ std::vector<Finding> analyze_javascript(const std::string& relative_path,
           "controlled code (CWE-502). Do not eval() deserialized data; "
           "work with the parsed plain object/array directly.",
           FindingSeverity::High, "CWE-502", 0.5, relative_path, line_no, line));
+    }
+
+    if (std::regex_search(line, where_sink_re) && matches_any(line, dynamic_construction)) {
+      findings.push_back(make_finding(
+          "AEGIS-JS-005", "NoSQL injection via $where with dynamic construction",
+          "A MongoDB $where clause's value is built using template-literal "
+          "interpolation or string concatenation. $where executes its "
+          "string as raw JavaScript against every document in the "
+          "collection, so if any interpolated value can be influenced by "
+          "a user, this allows arbitrary NoSQL/JavaScript injection "
+          "(CWE-943). Avoid $where entirely for user-influenced values; "
+          "use standard query operators (e.g. {field: {$gt: value}}) with "
+          "properly-typed/validated inputs instead.",
+          FindingSeverity::Critical, "CWE-943", 0.6, relative_path, line_no, line));
     }
 
     if (std::regex_search(line, merge_sink_re)) {

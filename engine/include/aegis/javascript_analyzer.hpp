@@ -27,6 +27,13 @@ namespace aegis {
 //   - AEGIS-JS-004  Prototype-pollution-prone Object.assign()/deep-merge
 //                    pattern applied directly to req.body without a
 //                    denylist for '__proto__'/'constructor' (CWE-1321)
+//   - AEGIS-JS-005  NoSQL injection via a MongoDB $where clause whose
+//                    value is built with template-literal interpolation
+//                    or string concatenation (CWE-943) — added after
+//                    real-world testing against OWASP/NodeGoat's
+//                    app/data/allocations-dao.js, which has exactly this
+//                    pattern for its intentional "A1-2 NoSQL Injection"
+//                    training vulnerability
 //
 // Known limitations (intentionally disclosed, not claimed as solved):
 //   - Single-statement (line-local) heuristics only, same caveat as the

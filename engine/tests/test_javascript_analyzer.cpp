@@ -122,6 +122,41 @@ void test_merge_of_fixed_object_not_flagged() {
   std::cout << "[PASS] test_merge_of_fixed_object_not_flagged" << std::endl;
 }
 
+// Regression test for a real-world gap found by testing against the
+// genuinely-present OWASP/NodeGoat repository (app/data/
+// allocations-dao.js): a MongoDB $where clause built with template-
+// literal interpolation of a user-controlled 'threshold' query param —
+// NodeGoat's intentional "A1-2 NoSQL Injection" training vulnerability.
+void test_nosql_injection_via_where_detected() {
+  const std::string content =
+      "function getByUserIdAndThreshold(userId, threshold) {\n"
+      "  return {\n"
+      "    $where: `this.userId == ${userId} && this.stocks > '${threshold}'`\n"
+      "  };\n"
+      "}\n";
+
+  const auto findings = aegis::analyze_javascript("vuln_nosql.js", content);
+  assert(has_rule(findings, "AEGIS-JS-005"));
+  for (const auto& f : findings) {
+    if (f.rule_id == "AEGIS-JS-005") {
+      assert(f.cwe == "CWE-943");
+      assert(f.start_line == 3);
+    }
+  }
+  std::cout << "[PASS] test_nosql_injection_via_where_detected" << std::endl;
+}
+
+void test_where_with_literal_value_not_flagged() {
+  const std::string content =
+      "function getActiveUsers() {\n"
+      "  return { $where: 'this.active == true' };\n"
+      "}\n";
+
+  const auto findings = aegis::analyze_javascript("clean_nosql.js", content);
+  assert(!has_rule(findings, "AEGIS-JS-005"));
+  std::cout << "[PASS] test_where_with_literal_value_not_flagged" << std::endl;
+}
+
 void test_clean_file_produces_zero_findings() {
   const std::string content =
       "function add(a, b) {\n"
@@ -145,5 +180,7 @@ void run_javascript_analyzer_tests() {
   test_json_parse_not_flagged();
   test_prototype_pollution_via_merge_detected();
   test_merge_of_fixed_object_not_flagged();
+  test_nosql_injection_via_where_detected();
+  test_where_with_literal_value_not_flagged();
   test_clean_file_produces_zero_findings();
 }
