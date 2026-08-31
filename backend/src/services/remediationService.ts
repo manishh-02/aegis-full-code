@@ -1,7 +1,10 @@
+import fsp from 'fs/promises';
+import path from 'path';
 import { UnrecoverableError } from 'bullmq';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { findFindingById, updateFindingStatus } from '../db/repositories/findingRepository.js';
+import { findScanById } from '../db/repositories/scanRepository.js';
 import { createAiRun, completeAiRun, failAiRun, recordAiToolCall } from '../db/repositories/aiRunRepository.js';
 import { createPatch } from '../db/repositories/patchRepository.js';
 import { findSimilarCodeChunks } from '../db/repositories/codeChunkRepository.js';
@@ -11,6 +14,7 @@ import { publishScanEvent } from '../ws/scanEventBus.js';
 import { IntegrationNotConfiguredError } from '../utils/errors.js';
 import { validationQueue, type AiRemediationJobData } from '../queues/definitions.js';
 import { finalizeAutoRemediationChain } from './pipelineOrchestrator.js';
+import type { ScanStage } from '../types/domain.js';
 
 /**
  * AI remediation stage of the Aegis pipeline — the GenAI patch-generation
@@ -65,6 +69,70 @@ export interface RemediationResultSummary {
   aiRunId: string;
   patchId: string | null;
   patchGenerated: boolean;
+}
+
+function extractLocalSnapshotPath(stages: ScanStage[]): string | null {
+  const ingestion = stages.find((s) => s.name === 'INGESTION');
+  const p = ingestion?.metadata?.localSnapshotPath;
+  return typeof p === 'string' ? p : null;
+}
+
+/** How many lines of verbatim context to include above/below the finding's
+ *  own start/end lines when building the ground-truth file excerpt passed
+ *  to the remediation model. Generous enough to cover typical function
+ *  bodies (the dominant finding shape — complexity/architecture findings
+ *  span a whole function) while staying well within prompt-size budgets. */
+const FILE_CONTEXT_PADDING_LINES = 30;
+
+/**
+ * Reads the ACTUAL current content of `filePath` from the scan's on-disk
+ * snapshot and returns a verbatim, line-numbered excerpt centered on
+ * [startLine, endLine] (padded by FILE_CONTEXT_PADDING_LINES on each side,
+ * clamped to the file's real bounds). This is the ground-truth context
+ * that fixes Bug#8 (AI-hallucinated diff-hunk context lines) — see the
+ * doc comment on `RemediationContext.fileContext` in remediationClient.ts
+ * for the full root-cause explanation.
+ *
+ * Returns null (never throws) if the snapshot path is missing, the file
+ * doesn't exist, or any other read error occurs — remediation must
+ * degrade gracefully to the old snippet-only behavior rather than fail
+ * the whole job over what is fundamentally a best-effort context
+ * enrichment step, exactly mirroring the RAG-retrieval best-effort
+ * pattern already used by `retrieveRagContext` below.
+ */
+async function readVerbatimFileContext(
+  snapshotPath: string | null,
+  filePath: string,
+  startLine: number,
+  endLine: number
+): Promise<string | null> {
+  if (!snapshotPath) return null;
+  try {
+    // filePath is analyzer-reported and always relative to the repo root;
+    // path.join + a containment check guards against a pathological
+    // absolute/traversal value ever escaping the snapshot directory.
+    const resolvedSnapshot = path.resolve(snapshotPath);
+    const absoluteFilePath = path.resolve(resolvedSnapshot, filePath);
+    if (!absoluteFilePath.startsWith(resolvedSnapshot + path.sep) && absoluteFilePath !== resolvedSnapshot) {
+      logger.warn({ snapshotPath, filePath }, 'Finding filePath resolved outside snapshot dir — skipping file context read');
+      return null;
+    }
+    const content = await fsp.readFile(absoluteFilePath, 'utf-8');
+    const lines = content.split('\n');
+    const from = Math.max(1, startLine - FILE_CONTEXT_PADDING_LINES);
+    const to = Math.min(lines.length, endLine + FILE_CONTEXT_PADDING_LINES);
+    const excerpt: string[] = [];
+    for (let ln = from; ln <= to; ln++) {
+      excerpt.push(`${ln}: ${lines[ln - 1] ?? ''}`);
+    }
+    return excerpt.join('\n');
+  } catch (err) {
+    logger.warn(
+      { err, snapshotPath, filePath },
+      'Could not read actual file content for remediation context; falling back to snippet-only'
+    );
+    return null;
+  }
 }
 
 async function retrieveRagContext(
@@ -144,6 +212,29 @@ export async function processRemediationJob(
       relatedChunkCount: relatedChunks.length,
     });
 
+    // Bug#8 deep fix: read the ACTUAL current file content from the scan's
+    // on-disk snapshot (same field analysisService.ts/embeddingService.ts/
+    // validationService.ts already read) so the model has verbatim ground
+    // truth for the exact surrounding lines, instead of only the
+    // analyzer's single-line snippet + semantically-similar RAG chunks.
+    // Best-effort: never blocks or fails remediation if the snapshot is
+    // unavailable or the file can't be read.
+    const scanForContext = await findScanById(finding.scanId);
+    const snapshotPath = scanForContext ? extractLocalSnapshotPath(scanForContext.stages) : null;
+    const fileContext = await readVerbatimFileContext(
+      snapshotPath,
+      finding.filePath,
+      finding.startLine,
+      finding.endLine
+    );
+    await recordAiToolCall({
+      aiRunId: aiRun.id,
+      toolName: 'file_context_read',
+      input: { filePath: finding.filePath, startLine: finding.startLine, endLine: finding.endLine },
+      output: { found: fileContext !== null, contextLength: fileContext?.length ?? 0 },
+      durationMs: 0,
+    });
+
     const genStartedAt = Date.now();
     let result;
     try {
@@ -159,6 +250,7 @@ export async function processRemediationJob(
         endLine: finding.endLine,
         snippet: querySnippet || null,
         relatedChunks,
+        fileContext,
       });
       await recordAiToolCall({
         aiRunId: aiRun.id,
