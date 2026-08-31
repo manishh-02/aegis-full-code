@@ -29,8 +29,22 @@ export function buildAuthorizeUrl(state: string): string {
 
 interface GithubTokenResponse {
   access_token?: string;
+  refresh_token?: string;
+  /** Seconds until the access token expires. Only present when the OAuth
+   *  App has short-lived tokens enabled — GitHub made this the DEFAULT for
+   *  every OAuth App created after 2026-08-14 ("Rotating tokens for OAuth
+   *  apps"), so this must always be handled, not treated as legacy/optional. */
+  expires_in?: number;
+  refresh_token_expires_in?: number;
   error?: string;
   error_description?: string;
+}
+
+interface ExchangedToken {
+  accessToken: string;
+  refreshToken: string | null;
+  accessTokenExpiresAt: Date | null;
+  refreshTokenExpiresAt: Date | null;
 }
 
 interface GithubUserResponse {
@@ -47,7 +61,31 @@ interface GithubEmailResponse {
   verified: boolean;
 }
 
-async function exchangeCodeForAccessToken(code: string): Promise<string> {
+/**
+ * Converts a GitHub token-endpoint response into our internal shape,
+ * capturing the short-lived-token fields (`expires_in`, `refresh_token`,
+ * `refresh_token_expires_in`) whenever GitHub includes them. GitHub only
+ * includes these fields when the OAuth App has "Expire user authorization
+ * tokens" enabled — which is now the default for every OAuth App created
+ * since 2026-08-14, including this project's own app. When absent (an
+ * older OAuth App that opted out), the token is treated as non-expiring,
+ * matching GitHub's own semantics.
+ */
+function toExchangedToken(data: GithubTokenResponse): ExchangedToken {
+  const now = Date.now();
+  return {
+    accessToken: data.access_token as string,
+    refreshToken: data.refresh_token ?? null,
+    accessTokenExpiresAt:
+      typeof data.expires_in === 'number' ? new Date(now + data.expires_in * 1000) : null,
+    refreshTokenExpiresAt:
+      typeof data.refresh_token_expires_in === 'number'
+        ? new Date(now + data.refresh_token_expires_in * 1000)
+        : null,
+  };
+}
+
+async function exchangeCodeForAccessToken(code: string): Promise<ExchangedToken> {
   const response = await fetch(GITHUB_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -68,7 +106,42 @@ async function exchangeCodeForAccessToken(code: string): Promise<string> {
       data.error_description ?? data.error ?? 'No access_token returned'
     );
   }
-  return data.access_token;
+  return toExchangedToken(data);
+}
+
+/**
+ * Exchanges a still-valid refresh_token for a new access/refresh token
+ * pair via GitHub's `grant_type=refresh_token` flow. Called transparently
+ * by `githubConnectionRepository.getGithubAccessTokenForUser` whenever the
+ * stored access token has expired — see migration
+ * 0003_github_token_refresh for the columns this relies on.
+ */
+export async function refreshGithubAccessToken(refreshToken: string): Promise<ExchangedToken> {
+  const response = await fetch(GITHUB_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      client_id: config.GITHUB_CLIENT_ID,
+      client_secret: config.GITHUB_CLIENT_SECRET,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new UpstreamServiceError(
+      'GitHub OAuth',
+      `token refresh returned HTTP ${response.status}`
+    );
+  }
+  const data = (await response.json()) as GithubTokenResponse;
+  if (!data.access_token) {
+    throw new UpstreamServiceError(
+      'GitHub OAuth',
+      data.error_description ?? data.error ?? 'No access_token returned from refresh'
+    );
+  }
+  return toExchangedToken(data);
 }
 
 async function fetchGithubUser(accessToken: string): Promise<GithubUserResponse> {
@@ -92,7 +165,8 @@ async function fetchPrimaryEmail(accessToken: string): Promise<string | null> {
 }
 
 export async function exchangeCodeForSession(code: string): Promise<AuthResult> {
-  const accessToken = await exchangeCodeForAccessToken(code);
+  const exchanged = await exchangeCodeForAccessToken(code);
+  const accessToken = exchanged.accessToken;
   const githubUser = await fetchGithubUser(accessToken);
   const email = githubUser.email ?? (await fetchPrimaryEmail(accessToken));
 
@@ -123,6 +197,9 @@ export async function exchangeCodeForSession(code: string): Promise<AuthResult> 
     userId: user.id,
     githubAccountLogin: githubUser.login,
     accessToken,
+    refreshToken: exchanged.refreshToken,
+    accessTokenExpiresAt: exchanged.accessTokenExpiresAt,
+    refreshTokenExpiresAt: exchanged.refreshTokenExpiresAt,
     scopes: ['read:user', 'user:email', 'repo'],
   });
 

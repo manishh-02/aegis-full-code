@@ -12,7 +12,7 @@ import {
 import { createScan } from '../db/repositories/scanRepository.js';
 import { getGithubAccessTokenForUser } from '../db/repositories/githubConnectionRepository.js';
 import * as githubApi from '../services/githubApiService.js';
-import { AuthorizationError, NotFoundError, ValidationError } from '../utils/errors.js';
+import { AuthenticationError, AuthorizationError, NotFoundError, UpstreamServiceError, ValidationError } from '../utils/errors.js';
 import { ingestionQueue } from '../queues/definitions.js';
 import { publishScanEvent } from '../ws/scanEventBus.js';
 import { config } from '../config/env.js';
@@ -41,11 +41,41 @@ async function createAndEnqueueScan(
 
   const { Octokit } = await import('@octokit/rest');
   const octokit = new Octokit({ auth: token });
-  const branchInfo = await octokit.repos.getBranch({
-    owner: repo.owner,
-    repo: repo.name,
-    branch: repo.defaultBranch,
-  });
+  let branchInfo: Awaited<ReturnType<typeof octokit.repos.getBranch>>;
+  try {
+    branchInfo = await octokit.repos.getBranch({
+      owner: repo.owner,
+      repo: repo.name,
+      branch: repo.defaultBranch,
+    });
+  } catch (err) {
+    // Never let a raw Octokit RequestError escape as an unhandled 500 —
+    // translate GitHub's real HTTP status into our typed error hierarchy so
+    // the frontend gets an actionable message instead of a generic
+    // "Internal Server Error". A 401 here means the stored access token was
+    // rejected by GitHub (e.g. it expired — see githubConnectionRepository's
+    // auto-refresh path, which already tried and failed, or the user
+    // revoked the app's access on github.com/settings/applications) and the
+    // user must reconnect GitHub via GET /api/auth/github.
+    const status = (err as { status?: number }).status;
+    if (status === 401) {
+      throw new AuthenticationError(
+        'GitHub rejected the stored access token (401 Bad credentials). Your GitHub connection ' +
+          'has expired or was revoked — reconnect GitHub via the Settings page and try again.'
+      );
+    }
+    if (status === 404) {
+      throw new ValidationError(
+        `Branch "${repo.defaultBranch}" was not found on ${repo.owner}/${repo.name} — it may have ` +
+          'been renamed or deleted on GitHub.'
+      );
+    }
+    throw new UpstreamServiceError(
+      'GitHub API',
+      `Failed to resolve HEAD commit of ${repo.owner}/${repo.name}@${repo.defaultBranch}`,
+      err
+    );
+  }
 
   const scan = await createScan({
     repositoryId: repo.id,
