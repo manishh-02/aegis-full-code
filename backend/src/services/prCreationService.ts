@@ -217,7 +217,42 @@ export async function processPrCreationJob(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logger.error({ err, patchId, findingId: finding.id }, 'PR-creation job failed');
-    await updatePatchStatus(patch.id, 'failed');
+
+    // CRITICAL fix (root-caused via a real live E2E run): a patch that
+    // reaches this stage has, by the guard at the top of this function,
+    // already been validated with `status = 'passed'` (built/tested/
+    // resolved the finding/no regression). If the ONLY reason PR-creation
+    // cannot proceed is a missing or unconfigured GitHub integration —
+    // `IntegrationNotConfiguredError` (server-wide OAuth app not set up) or
+    // this function's own "No GitHub connection found for repository
+    // owner" `UnrecoverableError` (repository owner never completed GitHub
+    // OAuth, e.g. a direct-injection test user, per this project's
+    // documented "skip OAuth, never fabricate credentials" testing
+    // constraint) — that is a precondition failure of the PR-creation
+    // STEP, not evidence the patch itself is defective. Unconditionally
+    // overwriting `patches.status` to 'failed' here previously mislabeled
+    // every genuinely-passing, zero-regression patch as "failed" the
+    // instant it hit this precondition, silently destroying the very
+    // validation result (`resolved: true, testsPassed: true,
+    // regression: false`) this pipeline just finished proving — observed
+    // directly across two separate E2E runs (patches
+    // 770cec5c-01ce-4ea8-8161-90c961477bdf and
+    // 84c57f73-91f5-4317-9768-f828632aabdd), both stuck showing
+    // `status: 'failed'` in the API/UI (`PatchStatusPill`) despite being
+    // fully validated and ready to apply. Only mark the patch itself
+    // 'failed' here for failures that indicate the PATCH content or its
+    // application to the live repository is actually broken (e.g. the
+    // diff no longer applies against the GitHub default branch's current
+    // HEAD, or a real GitHub API rejection of the branch/commit/PR
+    // payload) — never for a missing/unconfigured integration, which is
+    // an account-setup gap, fully surfaced via the SCAN_FAILED event and
+    // error log below, not a silently-hidden failure.
+    const isMissingIntegration =
+      err instanceof IntegrationNotConfiguredError ||
+      (err instanceof UnrecoverableError && /No GitHub connection found/.test(err.message));
+    if (!isMissingIntegration) {
+      await updatePatchStatus(patch.id, 'failed');
+    }
     await publishScanEvent('SCAN_FAILED', finding.scanId, finding.repositoryId, {
       findingId: finding.id,
       patchId: patch.id,
