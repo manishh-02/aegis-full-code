@@ -124,6 +124,50 @@ void test_non_scannable_extension_is_skipped() {
   std::cout << "[PASS] test_non_scannable_extension_is_skipped" << std::endl;
 }
 
+void test_cpp_unbounded_string_functions_detected() {
+  // Regression for the exact real-world case exercised in this session's
+  // manual E2E test against github.com/manishh-02/newww's main.cpp: a
+  // classic C/C++ stack buffer overflow via strcpy() into an
+  // undersized fixed buffer. This is CWE-120/CWE-787, not a hardcoded
+  // secret — a distinct rule category from the original 10-rule set.
+  const fs::path root = fs::temp_directory_path() / "aegis_test_security_scanner_cpp_overflow";
+  fs::remove_all(root);
+  const std::string relative = "main.cpp";
+  write_file(root / relative,
+             "#include <iostream>\n"
+             "#include <cstring>\n\n"
+             "int main() {\n"
+             "    int* arr = new int[5];\n\n"
+             "    for (int i = 0; i <= 5; i++) {\n"
+             "        arr[i] = i;\n"
+             "    }\n\n"
+             "    char src[] = \"This string is too long\";\n"
+             "    char dest[5];\n\n"
+             "    strcpy(dest, src);\n\n"
+             "    delete[] arr;\n\n"
+             "    return 0;\n"
+             "}\n");
+
+  const std::vector<aegis::SourceFile> files = {make_source_file(root, relative)};
+  const auto findings = aegis::scan_for_security_findings(root.string(), files);
+
+  assert(!findings.empty());
+  bool found_strcpy = false;
+  for (const auto& finding : findings) {
+    if (finding.rule_id == "AEGIS-SEC-011") {
+      found_strcpy = true;
+      assert(finding.file_path == "main.cpp");
+      assert(finding.start_line == 14);  // the strcpy(dest, src); line
+      assert(finding.severity == aegis::FindingSeverity::High);
+      assert(finding.cwe == "CWE-120");
+    }
+  }
+  assert(found_strcpy);
+
+  fs::remove_all(root);
+  std::cout << "[PASS] test_cpp_unbounded_string_functions_detected" << std::endl;
+}
+
 void test_mixed_repository_only_flags_vulnerable_file() {
   // Regression for the exact multi-file scenario the real pipeline runs:
   // one clean file and one vulnerable file in the same repo snapshot must
@@ -156,5 +200,6 @@ void run_security_scanner_tests() {
   test_vulnerable_file_produces_findings();
   test_clean_file_produces_zero_findings();
   test_non_scannable_extension_is_skipped();
+  test_cpp_unbounded_string_functions_detected();
   test_mixed_repository_only_flags_vulnerable_file();
 }

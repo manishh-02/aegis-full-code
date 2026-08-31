@@ -78,6 +78,12 @@ CRITICAL RULES for constructing the diff:
 - The "@@ -oldStart,oldLines +newStart,newLines @@" header counts MUST exactly match the
   actual number of context+removed lines (oldLines) and context+added lines (newLines)
   in the hunk body that follows.
+- Every hunk MUST include at least 3 lines of unchanged (" ") context BEFORE the first
+  changed line AND at least 3 lines of unchanged (" ") context AFTER the last changed
+  line (use fewer only if the file itself has fewer lines available at the start/end).
+  A hunk that stops immediately after the last added/removed line with no trailing
+  context is REJECTED by standard patch tooling even when its content is byte-correct —
+  do not omit trailing context to keep the hunk short.
 - If the "Actual current file content" section is absent (could not be read), fall back
   to the offending snippet, but be conservative — if you cannot be confident the
   surrounding lines you'd need to reference are correct, return an empty diff instead of

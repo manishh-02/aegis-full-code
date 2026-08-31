@@ -71,6 +71,44 @@ const std::vector<SecurityRule>& security_rules() {
        "Debug mode left enabled can leak stack traces, source code, and "
        "environment details to end users in production.",
        FindingSeverity::Medium, "CWE-489", 0.4},
+      // C/C++ unbounded string functions — classic memory-safety bug
+      // class (stack/heap buffer overflow) covered by CWE-120/CWE-787.
+      // strcpy()/strcat()/sprintf() perform no bounds checking against
+      // the destination buffer's actual size; gets() has no bound at
+      // all. Each is a real, well-known root cause of exploitable
+      // overflows in C/C++ code and is flagged unconditionally here
+      // (bounded variants like strncpy/snprintf are intentionally not
+      // matched, since the "n"-prefixed calls provide the missing bound).
+      {"strcpy(", "AEGIS-SEC-011", "Unbounded string copy (strcpy)",
+       "strcpy() copies until it hits a NUL terminator with no bound on "
+       "the destination buffer's size. If the source string can exceed "
+       "the destination's capacity this is a stack/heap buffer overflow "
+       "(CWE-120/CWE-787) and a classic memory-corruption vulnerability. "
+       "Use strncpy() with an explicit length, or a bounds-checked "
+       "alternative (e.g. std::string, strlcpy()).",
+       FindingSeverity::High, "CWE-120", 0.6},
+      {"strcat(", "AEGIS-SEC-012", "Unbounded string concatenation (strcat)",
+       "strcat() appends until it hits a NUL terminator with no bound on "
+       "the destination buffer's remaining capacity, risking a buffer "
+       "overflow (CWE-120/CWE-787) if the combined length exceeds the "
+       "destination's size. Use strncat() with an explicit length, or a "
+       "bounds-checked alternative.",
+       FindingSeverity::High, "CWE-120", 0.6},
+      {"gets(", "AEGIS-SEC-013", "Unbounded input read (gets)",
+       "gets() reads an unbounded amount of input into a fixed-size "
+       "buffer with no way to limit how much is written, making a "
+       "buffer overflow (CWE-120/CWE-787) unavoidable for sufficiently "
+       "long input. gets() was removed from the C11/C++14 standard "
+       "library for exactly this reason; use fgets() with an explicit "
+       "buffer size instead.",
+       FindingSeverity::Critical, "CWE-120", 0.7},
+      {"sprintf(", "AEGIS-SEC-014", "Unbounded formatted write (sprintf)",
+       "sprintf() writes formatted output with no bound on the "
+       "destination buffer's size, risking a buffer overflow "
+       "(CWE-120/CWE-787) if the formatted output exceeds the "
+       "destination's capacity. Use snprintf() with an explicit buffer "
+       "size instead.",
+       FindingSeverity::High, "CWE-120", 0.5},
   };
   return rules;
 }

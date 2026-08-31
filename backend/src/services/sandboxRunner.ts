@@ -193,6 +193,29 @@ export async function runSandboxedCommand(params: {
  * assumes surrounding code that isn't actually present in the file — still
  * correctly fails with a content-mismatch error, not silently misapplied).
  *
+ * `-C1` is also passed to both invocations. Root cause (discovered via direct
+ * reproduction against a real AI-generated remediation patch from a live
+ * end-to-end run against a real GitHub repo, manishh-02/newww): `git apply`'s
+ * default context-matching strictness is equivalent to requiring ~3 lines of
+ * unchanged context on BOTH sides of a hunk's changed lines before it will
+ * trust the hunk's placement, even when `--recount` has already fixed the
+ * header counts and the hunk's actual content matches the real file
+ * byte-for-byte. A hunk with full leading context but LESS than that many
+ * trailing context lines (e.g. a fix at/near the last few lines of a
+ * function, or one the model wrote slightly short) is rejected outright as
+ * "patch failed" / "patch does not apply" — confirmed via isolated testing
+ * with `git apply -C0/-C1/-C2/-C3 --check` against the exact same patch and
+ * file: -C0/-C1/-C2 all succeed, only the default -C3-equivalent strictness
+ * fails. `-C1` relaxes this to requiring only 1 line of context on each side
+ * (still real, exact, byte-for-byte content verification against the actual
+ * file — NOT fuzzy/best-effort matching; a genuinely stale or hallucinated
+ * patch whose context doesn't match the real file still correctly fails).
+ * This is intentionally paired with an updated remediation system prompt
+ * (remediationClient.ts) that now explicitly instructs the model to always
+ * include >=3 lines of trailing context, so this flag is a safety net for
+ * patches that still fall short of that, not a replacement for fixing
+ * generation quality at the source.
+ *
  * Returns `{applied: false, reason}` rather than throwing on a normal
  * "patch does not apply" outcome — that is a legitimate validation-failure
  * result the caller must persist, not a crash.
@@ -224,7 +247,7 @@ export async function applyDiffToWorkdir(params: {
 
   try {
     const check = await runSandboxedCommand({
-      command: `git apply --recount --check "${patchFile}"`,
+      command: `git apply -C1 --recount --check "${patchFile}"`,
       cwd: params.workdir,
       timeoutMs: 30_000,
     });
@@ -236,7 +259,7 @@ export async function applyDiffToWorkdir(params: {
     }
 
     const apply = await runSandboxedCommand({
-      command: `git apply --recount "${patchFile}"`,
+      command: `git apply -C1 --recount "${patchFile}"`,
       cwd: params.workdir,
       timeoutMs: 30_000,
     });
