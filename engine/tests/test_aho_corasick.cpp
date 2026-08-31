@@ -15,8 +15,17 @@ void test_single_pattern_match() {
 
 void test_multi_pattern_single_pass() {
   aegis::AhoCorasickAutomaton automaton({"AKIA", "eval(", "password"});
+  // NOTE: matching is case-sensitive by design (see aho_corasick.hpp), so
+  // the haystack must contain the exact literal "password" (lowercase) to
+  // exercise that pattern — a prior version of this test used
+  // "checkPassword()" (capital P), which can never match the lowercase
+  // "password" pattern and silently made this assertion permanently
+  // false. That went undetected because CMake's default Release build
+  // defines NDEBUG, which strips assert() into a no-op (see CMakeLists.txt
+  // fix forcing -UNDEBUG for the test binary) — this comment documents
+  // both bugs so neither regresses silently again.
   const std::string haystack =
-      "const key = 'AKIAABCDEFGH'; if (eval(x)) { checkPassword(); }";
+      "const key = 'AKIAABCDEFGH'; if (eval(x)) { checkpassword(); }";
   const auto matches = automaton.search(haystack);
   // Expect at least one match per pattern present in the haystack.
   bool found_akia = false, found_eval = false, found_password = false;

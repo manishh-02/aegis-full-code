@@ -83,3 +83,4 @@ backend/src/grpc/generated/
 *.pem
 *.key
 .github/workflows/ci.yml
+core

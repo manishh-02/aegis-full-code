@@ -116,5 +116,18 @@ add_executable(aegis_core_tests
   tests/test_security_scanner.cpp
 )
 target_link_libraries(aegis_core_tests PRIVATE aegis_core)
+
+# CRITICAL: the default CMAKE_BUILD_TYPE=Release (set above) implies
+# -DNDEBUG, which makes every assert() in these test files a silent no-op
+# — the test binary would run to completion and report success even if
+# every single assertion actually failed. This was discovered and fixed
+# during the multi-language upgrade: assert()-based tests had been
+# silently non-functional (the Docker build's "hard test gate" comment in
+# engine/Dockerfile was not actually gating on anything). -UNDEBUG here
+# re-enables real assert() checking for the test binary specifically,
+# without affecting the Release optimization flags (-O3) or NDEBUG status
+# of aegis_core/aegis_engine_server themselves.
+target_compile_options(aegis_core_tests PRIVATE -UNDEBUG)
+
 enable_testing()
 add_test(NAME aegis_core_tests COMMAND aegis_core_tests)
