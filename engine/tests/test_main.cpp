@@ -10,6 +10,9 @@ void run_aho_corasick_tests();
 void run_lru_cache_tests();
 void run_dependency_graph_tests();
 void run_security_scanner_tests();
+void run_cpp_analyzer_tests();
+void run_python_analyzer_tests();
+void run_javascript_analyzer_tests();
 
 int main() {
   std::cout << "=== aegis_core_tests ===" << std::endl;
@@ -18,6 +21,9 @@ int main() {
   run_lru_cache_tests();
   run_dependency_graph_tests();
   run_security_scanner_tests();
+  run_cpp_analyzer_tests();
+  run_python_analyzer_tests();
+  run_javascript_analyzer_tests();
   std::cout << "=== ALL TESTS PASSED ===" << std::endl;
   return 0;
 }

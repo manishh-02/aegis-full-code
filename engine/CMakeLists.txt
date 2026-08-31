@@ -64,6 +64,10 @@ add_library(aegis_core STATIC
   src/security_scanner.cpp
   src/complexity_scanner.cpp
   src/call_graph.cpp
+  src/cpp_analyzer.cpp
+  src/python_analyzer.cpp
+  src/javascript_analyzer.cpp
+  src/language_analyzer.cpp
   src/analysis_orchestrator.cpp
 )
 target_include_directories(aegis_core PUBLIC ${CMAKE_SOURCE_DIR}/include)
@@ -114,6 +118,9 @@ add_executable(aegis_core_tests
   tests/test_lru_cache.cpp
   tests/test_dependency_graph.cpp
   tests/test_security_scanner.cpp
+  tests/test_cpp_analyzer.cpp
+  tests/test_python_analyzer.cpp
+  tests/test_javascript_analyzer.cpp
 )
 target_link_libraries(aegis_core_tests PRIVATE aegis_core)
 

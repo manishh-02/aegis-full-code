@@ -5,6 +5,7 @@
 #include "aegis/call_graph.hpp"
 #include "aegis/complexity_scanner.hpp"
 #include "aegis/dependency_graph.hpp"
+#include "aegis/language_analyzer.hpp"
 #include "aegis/repo_walker.hpp"
 #include "aegis/security_scanner.hpp"
 #include "aegis/tarjan_scc.hpp"
@@ -70,6 +71,18 @@ AnalysisResult run_full_analysis(const std::string& repo_path) {
 
   // 6. Heuristic name-based call graph.
   result.call_graph = build_call_graph(walk.files);
+
+  // 7. Layer 2: extensible per-language deeper security analysis (C/C++
+  //    use-after-free/double-free/off-by-one, Python SQLi/command-
+  //    injection/insecure-deserialization/path-traversal, JS/TS SQLi/
+  //    path-traversal/insecure-deserialization/prototype-pollution). This
+  //    is additive to (never replaces) the Layer 1 Aho-Corasick literal
+  //    scan in step 4 above — see docs/DECISIONS.md ("2026-08-30") and
+  //    language_analyzer.hpp for the registry design that lets new
+  //    languages be added without touching this orchestrator again.
+  const auto language_findings = run_language_analyzers(repo_path, walk.files);
+  result.findings.insert(result.findings.end(), language_findings.begin(),
+                          language_findings.end());
 
   const auto finished_at = std::chrono::steady_clock::now();
   result.duration_ms = static_cast<int>(
