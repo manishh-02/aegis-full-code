@@ -167,6 +167,25 @@ std::vector<Finding> analyze_python(const std::string& relative_path,
       std::regex(R"(\.format\s*\()"),          // .format(...)
       std::regex(R"(['"]\s*%\s*\()"),          // old-style "..." % (...)
   };
+  // Real-world false-positive fix, discovered via a genuine AI-generated
+  // remediation for manuelz120/extremely-vulnerable-flask-app's
+  // routes/signup.py: the correct SQLAlchemy fix for
+  //     text(f"""SELECT id, code FROM {T} WHERE code = '{code}'""")
+  // is
+  //     text(f"""SELECT id, code FROM {T} WHERE code = :code"""), {"code": code}
+  // — this STILL contains an f-string (legitimately interpolating the
+  // static, non-user-controlled `RegistrationCode.__tablename__`), so the
+  // plain f-string signal above would keep flagging an already-safe query
+  // forever, making the finding unfixable in principle. The actual safety
+  // signal is that the *value* comparison now uses a named bind
+  // placeholder (`:code`) resolved via a separate bound-parameters dict
+  // argument (`{"code": code}`) passed to execute()/text(), rather than
+  // being interpolated directly into the SQL text. Require BOTH signals
+  // together (not just one) so a bare `:code` appearing coincidentally in
+  // SQL (e.g. a time literal) without an actual bound-params dict still
+  // gets flagged.
+  static const std::regex named_bind_placeholder_re(R"(:[A-Za-z_]\w+)");
+  static const std::regex bound_params_dict_re(R"(,\s*\{)");
 
   // --- AEGIS-PY-002: command injection -------------------------------
   static const std::regex os_system_re(R"(\bos\.\s*system\s*\()");
@@ -218,7 +237,13 @@ std::vector<Finding> analyze_python(const std::string& relative_path,
           static_cast<size_t>(sink_match.position(0)) + sink_match.length(0) - 1;
       const int end_line = find_statement_end_line(lines, idx, open_paren_col);
       const std::string statement = join_lines(lines, idx, end_line);
-      if (matches_any(statement, dynamic_construction)) {
+      const bool uses_named_bind_placeholder =
+          std::regex_search(statement, named_bind_placeholder_re);
+      const bool passes_bound_params_dict =
+          std::regex_search(statement, bound_params_dict_re);
+      const bool safely_parameterized =
+          uses_named_bind_placeholder && passes_bound_params_dict;
+      if (matches_any(statement, dynamic_construction) && !safely_parameterized) {
         findings.push_back(make_finding(
             "AEGIS-PY-001", "SQL injection via dynamically-built query",
             "A database query is built by concatenating/formatting a string "

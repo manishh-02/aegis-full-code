@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseUnifiedDiff, applyHunksToContent, applyFileDiff } from './diffParser.js';
+import { parseUnifiedDiff, applyHunksToContent, applyFileDiff, normalizeUnifiedDiffHeaders } from './diffParser.js';
 
 describe('parseUnifiedDiff', () => {
   it('parses a single-file, single-hunk diff with context/add/remove lines', () => {
@@ -312,5 +312,95 @@ describe('applyFileDiff', () => {
     expect(patched).toBe(
       'function add(a, b) {\n  return a + b; // fixed overflow check\n}'
     );
+  });
+});
+
+/**
+ * Regression tests for two real failed remediation patches found during a
+ * live end-to-end run (a Python SQLi fix on
+ * manuelz120/extremely-vulnerable-flask-app's `routes/signup.py`, and a
+ * Nodegoat `ProfileDAO` complexity fix on `app/data/profile-dao.js`). Both
+ * were confirmed via direct reproduction against copies of the exact
+ * failing patches and files to fail `git apply`'s default `-p1` path
+ * stripping because their `---`/`+++` headers either omitted the
+ * conventional `a/`/`b/` prefix entirely, or applied it asymmetrically
+ * (one side prefixed, one not) — see the doc comment on
+ * normalizeUnifiedDiffHeaders for the full root-cause writeup and
+ * sandboxRunner.ts's applyDiffToWorkdir for where this is actually wired
+ * in ahead of the real `git apply` invocation.
+ */
+describe('normalizeUnifiedDiffHeaders', () => {
+  it('adds the missing a/ and b/ prefixes when a diff omits them on both sides (real Python SQLi patch header)', () => {
+    const diff = ['--- routes/signup.py', '+++ routes/signup.py', '@@ -13,9 +13,9 @@', ' unchanged'].join('\n');
+    const result = normalizeUnifiedDiffHeaders(diff);
+    expect(result).toContain('--- a/routes/signup.py');
+    expect(result).toContain('+++ b/routes/signup.py');
+  });
+
+  it('corrects an asymmetric a//b/ prefix (real Nodegoat ProfileDAO patch header: old path unprefixed, new path b/-prefixed)', () => {
+    const diff = [
+      '--- app/data/profile-dao.js',
+      '+++ b/app/data/profile-dao.js',
+      '@@ -45,24 +45,15 @@',
+      ' unchanged',
+    ].join('\n');
+    const result = normalizeUnifiedDiffHeaders(diff);
+    expect(result).toContain('--- a/app/data/profile-dao.js');
+    expect(result).toContain('+++ b/app/data/profile-dao.js');
+  });
+
+  it('leaves an already-conventional a//b/-prefixed diff unchanged in content (idempotent)', () => {
+    const diff = ['--- a/src/x.ts', '+++ b/src/x.ts', '@@ -1,1 +1,1 @@', '-old', '+new'].join('\n');
+    expect(normalizeUnifiedDiffHeaders(diff)).toBe(diff);
+  });
+
+  it('preserves /dev/null markers for new-file and deleted-file diffs untouched', () => {
+    const newFileDiff = ['--- /dev/null', '+++ b/src/new.ts', '@@ -0,0 +1,1 @@', '+line'].join('\n');
+    expect(normalizeUnifiedDiffHeaders(newFileDiff)).toBe(newFileDiff);
+
+    const deletedFileDiff = ['--- a/src/old.ts', '+++ /dev/null', '@@ -1,1 +0,0 @@', '-line'].join('\n');
+    expect(normalizeUnifiedDiffHeaders(deletedFileDiff)).toBe(deletedFileDiff);
+  });
+
+  it('normalizes headers for multiple files within a single diff blob independently', () => {
+    const diff = [
+      '--- a.ts',
+      '+++ a.ts',
+      '@@ -1,1 +1,1 @@',
+      '-old a',
+      '+new a',
+      '--- b/b.ts',
+      '+++ b.ts',
+      '@@ -1,1 +1,1 @@',
+      '-old b',
+      '+new b',
+    ].join('\n');
+    const result = normalizeUnifiedDiffHeaders(diff);
+    const lines = result.split('\n');
+    expect(lines[0]).toBe('--- a/a.ts');
+    expect(lines[1]).toBe('+++ b/a.ts');
+    expect(lines[5]).toBe('--- a/b.ts');
+    expect(lines[6]).toBe('+++ b/b.ts');
+  });
+
+  it('does not alter hunk body lines (context/add/remove content) while normalizing headers', () => {
+    const diff = [
+      '--- routes/signup.py',
+      '+++ routes/signup.py',
+      '@@ -13,2 +13,2 @@',
+      "-SELECT id, code FROM t WHERE code = '{code}'",
+      '+SELECT id, code FROM t WHERE code = :code',
+    ].join('\n');
+    const result = normalizeUnifiedDiffHeaders(diff);
+    expect(result).toContain("-SELECT id, code FROM t WHERE code = '{code}'");
+    expect(result).toContain('+SELECT id, code FROM t WHERE code = :code');
+  });
+
+  it('round-trips through parseUnifiedDiff correctly after normalization (paths still resolve to the bare relative path)', () => {
+    const diff = ['--- routes/signup.py', '+++ routes/signup.py', '@@ -1,1 +1,1 @@', '-old', '+new'].join('\n');
+    const normalized = normalizeUnifiedDiffHeaders(diff);
+    const [fileDiff] = parseUnifiedDiff(normalized);
+    expect(fileDiff.oldPath).toBe('routes/signup.py');
+    expect(fileDiff.newPath).toBe('routes/signup.py');
   });
 });

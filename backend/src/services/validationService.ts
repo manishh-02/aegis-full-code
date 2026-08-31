@@ -135,11 +135,47 @@ async function detectProjectCommands(rootDir: string): Promise<ProjectCommands> 
   }
 
   if ((await has('requirements.txt')) || (await has('pyproject.toml'))) {
+    // Root cause fixed here (discovered via a real live end-to-end
+    // re-validation run against manuelz120/extremely-vulnerable-flask-app,
+    // after the container's Python toolchain gap — "pip: not found" — was
+    // fixed by installing python3-pip): a bare `pip install` on this
+    // Debian-based image is rejected outright with "error:
+    // externally-managed-environment" (PEP 668) — Debian's system Python
+    // refuses to let pip write into the shared, image-wide site-packages
+    // at all, regardless of whether the target packages would conflict
+    // with anything. Even setting that policy aside, installing into the
+    // shared global site-packages would be a genuine isolation bug of its
+    // own: this sandbox already gives Node-based projects a fresh,
+    // per-validation-run `node_modules` (via a plain `npm ci` inside each
+    // validation's own copied sandboxDir); a global `pip install` would
+    // instead let concurrent validation runs for DIFFERENT repositories
+    // stomp on and version-conflict with each other's Python dependencies
+    // in the one shared interpreter, which is exactly the class of bug the
+    // per-run sandboxDir copy (copyRepoSnapshot, above) exists to prevent.
+    // Fix: create a fresh virtualenv inside this validation's own
+    // sandboxDir (`python3 -m venv .aegis-venv`) and install into THAT via
+    // its own pip, then run tests with that same venv's python/pytest —
+    // real per-run isolation, not a workaround flag that just silences the
+    // externally-managed-environment guard rail on the shared interpreter.
+    const venvBin = '.aegis-venv/bin';
+    const createVenv = `python3 -m venv ${venvBin}/..`;
+    const pipInstall = (await has('requirements.txt'))
+      ? `${venvBin}/pip install -r requirements.txt`
+      : `${venvBin}/pip install .`;
+    const hasPytestConfig = (await has('pytest.ini')) || (await has('pyproject.toml'));
+    // pytest itself is installed here, as part of the network-enabled
+    // install step, NOT inside testCmd below — testCmd deliberately runs
+    // with network disabled (the real untrusted-execution boundary this
+    // sandbox exists to enforce; see runSandboxedCommand's allowNetwork
+    // doc comment), so any package install must happen during this step.
+    const installWithPytest = hasPytestConfig
+      ? `${createVenv} && ${pipInstall} && ${venvBin}/pip install pytest --quiet`
+      : `${createVenv} && ${pipInstall}`;
     return {
       kind: 'python',
-      installCmd: (await has('requirements.txt')) ? 'pip install -r requirements.txt' : 'pip install .',
+      installCmd: installWithPytest,
       buildCmd: null,
-      testCmd: (await has('pytest.ini')) || (await has('pyproject.toml')) ? 'pytest -q' : null,
+      testCmd: hasPytestConfig ? `${venvBin}/pytest -q` : null,
     };
   }
 

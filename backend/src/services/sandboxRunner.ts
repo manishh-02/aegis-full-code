@@ -5,6 +5,7 @@ import path from 'path';
 import { config } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 import { UpstreamServiceError } from '../utils/errors.js';
+import { normalizeUnifiedDiffHeaders } from '../utils/diffParser.js';
 
 /**
  * Real process-isolation primitives for the validation-sandbox worker.
@@ -219,6 +220,42 @@ export async function runSandboxedCommand(params: {
  * Returns `{applied: false, reason}` rather than throwing on a normal
  * "patch does not apply" outcome — that is a legitimate validation-failure
  * result the caller must persist, not a crash.
+ *
+ * Two-tier apply strategy (added after root-causing two real failed
+ * remediation patches from an earlier end-to-end run — a Python SQLi fix
+ * on manuelz120/extremely-vulnerable-flask-app's `routes/signup.py`, and a
+ * Nodegoat `ProfileDAO` complexity fix — both confirmed via direct
+ * reproduction against copies of the exact failing patches and files):
+ *
+ *  Tier 1 (strict): `git apply -C1 --recount --check`, exactly as before,
+ *  against a diff whose `---`/`+++` headers have first been normalized to
+ *  the conventional `a/`/`b/` form via `normalizeUnifiedDiffHeaders` (see
+ *  diffParser.ts for the full root-cause writeup — the model sometimes
+ *  omits the `a/`/`b/` prefix, or applies it asymmetrically, which broke
+ *  `git apply`'s default `-p1` path stripping even though the diff's own
+ *  content was correct). This tier requires exact, byte-for-byte content
+ *  matching — the same real verification as before.
+ *
+ *  Tier 2 (whitespace-tolerant fallback, ONLY tried if tier 1 fails):
+ *  `git apply --ignore-whitespace -C1 --recount --check`. Root cause this
+ *  addresses: reproduced directly against the real Nodegoat `ProfileDAO`
+ *  patch — the model's diff hunk had every context/removed line
+ *  hallucinated with 13 leading spaces of indentation where the real file
+ *  actually has 8, even though the verbatim ground-truth `fileContext` was
+ *  successfully supplied to it (confirmed via `ai_tool_calls.file_context_read`
+ *  for that exact run: `found: true`). `--ignore-whitespace` makes `git
+ *  apply` compare context/removed lines ignoring leading/trailing
+ *  whitespace differences (never touching added-line content, which is
+ *  written verbatim), which is exactly the class of error this is — a
+ *  real, otherwise-correct fix rejected only over whitespace it
+ *  hallucinated while copying context. This tier is intentionally tried
+ *  SECOND and only as a fallback (never first) so a genuine content
+ *  mismatch — different code entirely, not just different indentation —
+ *  still correctly fails at tier 1 in the normal case, and this fallback
+ *  cannot mask that class of failure since tier 2 still requires every
+ *  non-whitespace character to match exactly. Which tier actually applied
+ *  is recorded in the returned `reason`/logs for auditability — this is
+ *  never silent.
  */
 export async function applyDiffToWorkdir(params: {
   workdir: string;
@@ -242,24 +279,56 @@ export async function applyDiffToWorkdir(params: {
   // written to disk always ends with exactly one trailing newline fixes
   // it unconditionally: a diff that already ends with '\n' is written
   // unchanged; a diff missing it gets exactly one appended.
-  const normalizedDiff = params.diff.endsWith('\n') ? params.diff : `${params.diff}\n`;
+  //
+  // Also normalize `---`/`+++` headers to the conventional `a/`/`b/` form
+  // (see diffParser.ts's normalizeUnifiedDiffHeaders doc comment) before
+  // writing to disk, so `git apply`'s default `-p1` path-stripping always
+  // operates on the format it expects regardless of what the model
+  // actually emitted.
+  const headerNormalizedDiff = normalizeUnifiedDiffHeaders(params.diff);
+  const normalizedDiff = headerNormalizedDiff.endsWith('\n') ? headerNormalizedDiff : `${headerNormalizedDiff}\n`;
   await fsp.writeFile(patchFile, normalizedDiff, 'utf-8');
 
-  try {
+  const tryApply = async (
+    extraFlags: string
+  ): Promise<{ exitCode: number | null; stderr: string; stdout: string }> => {
     const check = await runSandboxedCommand({
-      command: `git apply -C1 --recount --check "${patchFile}"`,
+      command: `git apply ${extraFlags}-C1 --recount --check "${patchFile}"`,
       cwd: params.workdir,
       timeoutMs: 30_000,
     });
+    return check;
+  };
+
+  try {
+    let usedFlags = '';
+    let check = await tryApply('');
+    if (check.exitCode !== 0) {
+      // Tier 2 fallback: only whitespace-related mismatches (e.g. a
+      // hallucinated indentation level in otherwise-correct context/removed
+      // lines) are tolerated here — a genuine content mismatch still fails
+      // this tier identically, since every non-whitespace character must
+      // still match exactly.
+      const fallback = await tryApply('--ignore-whitespace ');
+      if (fallback.exitCode === 0) {
+        usedFlags = '--ignore-whitespace ';
+        check = fallback;
+        logger.warn(
+          { workdir: params.workdir },
+          'Strict git apply --check failed; patch applied only after falling back to --ignore-whitespace (hunk content matched exactly except for whitespace/indentation)'
+        );
+      }
+    }
+
     if (check.exitCode !== 0) {
       return {
         applied: false,
-        reason: `Patch does not apply cleanly to the checked-out tree (git apply --check exit=${check.exitCode}): ${check.stderr || check.stdout}`,
+        reason: `Patch does not apply cleanly to the checked-out tree even with --ignore-whitespace fallback (git apply --check exit=${check.exitCode}): ${check.stderr || check.stdout}`,
       };
     }
 
     const apply = await runSandboxedCommand({
-      command: `git apply -C1 --recount "${patchFile}"`,
+      command: `git apply ${usedFlags}-C1 --recount "${patchFile}"`,
       cwd: params.workdir,
       timeoutMs: 30_000,
     });
@@ -270,7 +339,10 @@ export async function applyDiffToWorkdir(params: {
       };
     }
 
-    return { applied: true, reason: null };
+    return {
+      applied: true,
+      reason: usedFlags ? 'Applied via --ignore-whitespace fallback tier (see logs).' : null,
+    };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new UpstreamServiceError('sandbox-apply-diff', message);

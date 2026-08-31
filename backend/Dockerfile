@@ -65,9 +65,44 @@ WORKDIR /app
 # "not found", easy to mis-read as a PATH issue). Installed here (not just
 # in a build stage) because it's the runtime image that actually executes
 # validation.
+# `python3-pip` is REQUIRED at runtime for the same reason `git` is above:
+# validationService.ts's detectProjectCommands() recognizes a Python project
+# (requirements.txt/pyproject.toml present) and runs `pip install -r
+# requirements.txt` inside the sandbox before build/test -- but the
+# node:20-slim base image has no Python toolchain at all. Root cause
+# discovered via a real live end-to-end re-validation run against
+# manuelz120/extremely-vulnerable-flask-app: the install step failed with
+# "bash: exec: pip: not found" (exit 127), which validationService.ts
+# correctly does NOT treat as a fabricated pass, but which also means EVERY
+# Python-project validation silently degrades to build/test-skipped
+# (buildPassed/testsPassed stay null) regardless of whether the AI-generated
+# patch itself is correct -- the finding-resolution check (re-running the
+# analysis engine) still works even without pip, but the project's own real
+# test suite (if it has one) never actually runs, which is a genuine gap in
+# validation rigor for Python repositories specifically. `python3-pip` here
+# (plus the python3 interpreter it depends on, pulled in automatically)
+# closes that gap the same way `git` was added above. A plain `pip` shim is
+# also symlinked to `pip3` since detectProjectCommands() invokes the bare
+# `pip` command name (Debian's python3-pip package only provides `pip3` by
+# default, not an unversioned `pip` alias).
+# `python3-venv` is ALSO required, separately from python3-pip: Debian splits
+# the stdlib `venv` module's actual `ensurepip` bootstrap support into this
+# package. Root cause discovered via a real live end-to-end re-validation run
+# against manuelz120/extremely-vulnerable-flask-app (retest3-signup-*, patch
+# 3f9b8aa7-a7ee-4bbe-ab87-27b91b6da19e): validationService.ts's per-sandbox
+# `python3 -m venv .aegis-venv` step (added to satisfy Debian's PEP 668
+# "externally-managed-environment" restriction on bare `pip install`) failed
+# with "The virtual environment was not created successfully because
+# ensurepip is not available ... apt install python3.11-venv" even though
+# python3-pip and python3 were already present -- Debian genuinely ships
+# `venv` module scaffolding without the ensurepip bootstrap unless this
+# separate package is installed. Without it, EVERY Python-project validation
+# would fail at the venv-creation step before dependencies are even
+# installed, regardless of patch correctness.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends git python3-pip python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/pip3 /usr/local/bin/pip
 
 # Run as a dedicated, unprivileged user (never root) inside the container.
 RUN groupadd --system aegis && useradd --system --gid aegis --home /app aegis

@@ -138,6 +138,33 @@ void test_sqlalchemy_parameterized_multiline_not_flagged() {
   std::cout << "[PASS] test_sqlalchemy_parameterized_multiline_not_flagged" << std::endl;
 }
 
+// Regression test for a real false positive found via a genuine AI-generated
+// remediation of manuelz120/extremely-vulnerable-flask-app's routes/signup.py
+// (patch 3f9b8aa7-a7ee-4bbe-ab87-27b91b6da19e): the correct SQLAlchemy fix
+// for the f-string-interpolated query keeps an f-string on the OUTER
+// text(f"""...""") call (because it still legitimately interpolates the
+// static, non-user-controlled RegistrationCode.__tablename__), while
+// switching the actual attacker-controlled value from raw interpolation to
+// a named bind placeholder (:code) plus a separate bound-parameters dict.
+// Before this fix, the analyzer's plain f-string signal kept flagging this
+// as unresolved forever, since the safe fix can never fully remove the
+// f-string here — the fix must recognize the :placeholder + {dict} pair as
+// the actual safety signal instead.
+void test_sqlalchemy_fstring_table_name_with_bind_param_value_not_flagged() {
+  const std::string content =
+      "def validate_token(code, session):\n"
+      "    result = session.execute(\n"
+      "        text(f\"\"\"\n"
+      "            SELECT id, code FROM {RegistrationCode.__tablename__} WHERE code = :code\n"
+      "        \"\"\"), {\"code\": code}).first()\n"
+      "    return result\n";
+
+  const auto findings = aegis::analyze_python("clean_sqlalchemy_fstring_table.py", content);
+  assert(!has_rule(findings, "AEGIS-PY-001"));
+  std::cout << "[PASS] test_sqlalchemy_fstring_table_name_with_bind_param_value_not_flagged"
+            << std::endl;
+}
+
 // Regression test for a real-world gap found by testing against the same
 // repository's routes/account.py: `from pickle import dumps, loads` then
 // a bare `loads(b64decode(preferences))` call with no `pickle.` prefix.
@@ -239,6 +266,7 @@ void run_python_analyzer_tests() {
   test_pickle_loads_detected();
   test_sqlalchemy_multiline_fstring_sql_injection_detected();
   test_sqlalchemy_parameterized_multiline_not_flagged();
+  test_sqlalchemy_fstring_table_name_with_bind_param_value_not_flagged();
   test_bare_pickle_loads_import_detected();
   test_bare_json_loads_import_not_flagged();
   test_similarly_named_function_not_flagged();

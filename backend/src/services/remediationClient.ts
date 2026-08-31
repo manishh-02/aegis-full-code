@@ -74,7 +74,16 @@ CRITICAL RULES for constructing the diff:
 - Every unchanged (" ") and removed ("-") line in your diff hunks MUST be copied
   VERBATIM (exact whitespace, quotes, brackets, regex characters, etc.) from that
   section — never paraphrase, reformat, or reconstruct a line from memory or from the
-  short offending snippet alone.
+  short offending snippet alone. In particular, copy the EXACT leading whitespace
+  (number of spaces/tabs) of every context and removed line character-for-character
+  from the ground-truth excerpt — never re-indent, re-wrap, or "clean up" a line's
+  indentation, even if it looks inconsistent; a diff that changes indentation on an
+  unchanged/removed line is a byte-for-byte content mismatch and will be rejected.
+- The "--- " (old file) and "+++ " (new file) header lines MUST both use the
+  conventional git prefix: "--- a/<path>" and "+++ b/<path>", with the SAME path on
+  both lines (only prefixed with a/ vs b/ respectively) unless the change is a genuine
+  file creation ("--- /dev/null") or deletion ("+++ /dev/null"). Never omit the a/ or
+  b/ prefix, and never use it on only one side.
 - The "@@ -oldStart,oldLines +newStart,newLines @@" header counts MUST exactly match the
   actual number of context+removed lines (oldLines) and context+added lines (newLines)
   in the hunk body that follows.
@@ -88,6 +97,20 @@ CRITICAL RULES for constructing the diff:
   to the offending snippet, but be conservative — if you cannot be confident the
   surrounding lines you'd need to reference are correct, return an empty diff instead of
   guessing.
+- For a "complexity" category finding: the analyzer's complexity score is computed by
+  literally counting decision-point TOKENS in the function's source lines — "if (",
+  "if(", "else if", "for (", "for(", "while (", "while(", "case ", "catch (", "catch(",
+  "&&", "||", "?", "elif " — one point each, plus a base of 1. Reformatting existing
+  conditionals onto fewer physical lines (e.g. collapsing a multi-line "if (x) {\\n  y;\\n}"
+  into a single line "if (x) { y; }") does NOT remove any decision-point token and will
+  NOT reduce this score — it is purely cosmetic and will leave the finding unresolved.
+  A genuine fix must actually REDUCE THE COUNT of these tokens within the function's
+  line range — e.g. by extracting a group of independent conditional blocks into a
+  separate helper function (moving those "if (" tokens out of this function's line span
+  entirely), replacing a chain of similar-shaped conditionals with a data-driven
+  loop/lookup table (net fewer branch tokens), or removing genuinely dead/redundant
+  branches. If you cannot identify a refactor that actually lowers the token count,
+  return an empty diff rather than a cosmetic reformat that will not resolve the finding.
 
 OUTPUT FORMAT — read carefully, this is not JSON:
 A unified diff routinely contains regex metacharacters and other backslash sequences

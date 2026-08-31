@@ -55,6 +55,67 @@ function stripGitPrefix(rawPath: string): string | null {
 }
 
 /**
+ * Root cause fixed here (discovered via direct DB inspection of two real
+ * failed remediation patches from an earlier end-to-end run: a Python SQLi
+ * fix on manuelz120/extremely-vulnerable-flask-app's `routes/signup.py`,
+ * and a Nodegoat `ProfileDAO` complexity fix): the remediation model
+ * (remediationClient.ts) is instructed to emit `--- a/path` / `+++ b/path`
+ * headers, but in practice sometimes omits the `a/`/`b/` prefix entirely on
+ * BOTH sides (`--- routes/signup.py` / `+++ routes/signup.py`), or applies
+ * it ASYMMETRICALLY (`--- app/data/profile-dao.js` with no prefix, but
+ * `+++ b/app/data/profile-dao.js` with one). This module's own
+ * `parseUnifiedDiff` (used by the PR-creation Git-Data-API path) already
+ * tolerates both cases via `stripGitPrefix` above and was never affected.
+ * However, the SEPARATE validation-sandbox path (sandboxRunner.ts) shells
+ * out to the real `git apply` binary, which defaults to `-p1` (strip
+ * exactly one leading path SEGMENT, on the assumption that segment is
+ * always the conventional `a/`/`b/` marker). When a header omits that
+ * prefix, `-p1` still unconditionally strips the file's OWN first real
+ * path segment instead — e.g. `routes/signup.py` becomes `signup.py`,
+ * which does not exist at the repository root, and `git apply --check`
+ * fails with "No such file or directory" even though the diff's actual
+ * hunk content is perfectly correct. Reproduced directly against a real
+ * copy of the exact failing patch and confirmed: `-p1` fails, `-p0`
+ * (no stripping at all) succeeds — but forcing `-p0` unconditionally would
+ * break every OTHER already-working patch that DOES use the conventional
+ * `a/`/`b/` prefix (the common case, e.g. the successful manishh-02/newww
+ * patches from the same session), since those need exactly one segment
+ * stripped.
+ *
+ * Fix: normalize every `---`/`+++` header to the conventional `a/`/`b/`
+ * form (adding it if absent, and independently on each side so an
+ * asymmetric header is corrected too) before the diff text is ever handed
+ * to the real `git apply` binary, so the existing `-p1`-based invocation
+ * (sandboxRunner.ts) always sees the format it actually expects,
+ * regardless of what the AI model actually emitted. `/dev/null` (new-file
+ * / deleted-file markers) is left untouched. This is purely a textual
+ * normalization of the header LINES — hunk bodies (context/add/remove
+ * content) are never touched, so this cannot mask or alter any genuine
+ * content mismatch.
+ */
+export function normalizeUnifiedDiffHeaders(diffText: string): string {
+  const lines = diffText.split(/\r?\n/);
+  const normalized = lines.map((line) => {
+    const oldMatch = FILE_HEADER_OLD.exec(line);
+    if (oldMatch) {
+      const raw = oldMatch[1].trim();
+      if (raw === '/dev/null') return line;
+      const bare = raw.replace(/^[ab]\//, '');
+      return `--- a/${bare}`;
+    }
+    const newMatch = FILE_HEADER_NEW.exec(line);
+    if (newMatch) {
+      const raw = newMatch[1].trim();
+      if (raw === '/dev/null') return line;
+      const bare = raw.replace(/^[ab]\//, '');
+      return `+++ b/${bare}`;
+    }
+    return line;
+  });
+  return normalized.join('\n');
+}
+
+/**
  * Parses a unified diff (possibly covering multiple files) into a list of
  * per-file hunk sets. Lines outside a recognized `---`/`+++`/`@@` header
  * are only ever hunk-body lines (context/add/remove); anything else
